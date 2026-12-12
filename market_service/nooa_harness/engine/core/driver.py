@@ -46,7 +46,7 @@ from ..kb import (
     build_output_format,
     build_system_prompt,
 )
-from ..schemas import coerce_turn, extract_json_object
+from ..schemas import coerce_turn, extract_narration_turn
 from ..controller import next_uncovered_phase
 from ..loop_states import (
     LOOP_TAG_CROSSWALK, NestedLoop, REGISTRY_HOME_LOOPS, SubLoop, TaskIntent,
@@ -56,8 +56,10 @@ from .chain import (
     POSITION_ORDER,
     POSITION_TOOLS,
     TOOL_POSITION,
+    assemble_join_call,
+    check_tool_preconditions,
     chain_completion,
-    chain_steer,
+    chain_halt_for,
     halt_steer,
     position_status,
     position_steer,
@@ -167,8 +169,9 @@ class InferenceEngine:
                       else Scope(DEFAULT_SYMBOL, CANONICAL_VENUE))
             symbol = symbol or _scope.symbol
             venue = venue or _scope.venue
-        self.symbol = symbol.upper()
-        self.venue = venue
+        self.scope = Scope(symbol, venue)
+        self.symbol = self.scope.symbol
+        self.venue = self.scope.venue
         self.session_id = session_id or _stable_session_id(self.symbol, self.venue)
         # C2 delivery sink: where THE answer is delivered at PLACEMENT
         # (CLI channel / interaction plane). None = headless; the host
@@ -370,7 +373,9 @@ class InferenceEngine:
         """
         return build_output_format()
 
-    async def _call_llm(self, user_prompt: str) -> str:
+    async def _call_llm(
+        self, user_prompt: str, *, allow_structured: bool = True, authoring: bool = False,
+    ) -> str:
         """One LLM call over the cycle-scoped system prompt.
 
         The system prompt is rendered ONCE per cycle (``SystemPromptCache``)
@@ -385,18 +390,22 @@ class InferenceEngine:
         evidence. Streaming unavailability (``RuntimeError``) falls back
         to the buffered call — supervision degrades, the turn does not.
         """
+        system = kb.AUTHORING_SYSTEM_PROMPT if authoring else self._system_prompt_cache.get()
         if streaming_enabled():
             try:
                 return await call_narration_llm_streaming(
                     self.llm, user_prompt,
-                    system_prompt=self._system_prompt_cache.get(),
+                    system_prompt=system,
                     engine=self,
+                    authoring=authoring,
                 )
             except RuntimeError:
                 log.debug("streaming unavailable; buffered narration fallback")
         return await call_narration_llm(
             self.llm, user_prompt,
-            system_prompt=self._system_prompt_cache.get(),
+            system_prompt=system,
+            allow_structured=allow_structured,
+            authoring=authoring,
         )
 
     # ------------------------------------------------------------------
@@ -469,15 +478,30 @@ class InferenceEngine:
             return
         st.tool_rounds_used += 1
         round_results: dict[str, Any] = {}
-        for call in to_execute:
+        halted_tool = (st.chain_halt or {}).get("tool") if st.loop_tag == "reasoning" else None
+        reform_attempted = False
+        assembly_halted = False
+        cycle_scope = self.scope.as_scope_dict()
+        for index, call in enumerate(to_execute):
             raw_name = str(call.get("name", ""))
+            canonical = _normalize_tool_name(raw_name) or raw_name
+            if halted_tool is not None and (canonical != halted_tool or reform_attempted):
+                st.capability_log.append(capability_log_entry(
+                    f"tool.out_of_position:{canonical}",
+                    {"symbol": self.symbol, "venue": self.venue}, "denied",
+                    detail={"reason": "track_halted", "halted_tool": halted_tool},
+                ))
+                st.dispatched_in_pass += 1
+                if raw_name and raw_name not in st.unexecuted:
+                    st.unexecuted.append(raw_name)
+                round_results.setdefault(canonical, None)
+                continue
             try:
                 args = dict(call.get("args") or {})
             except (TypeError, ValueError):
-                # args was NOT an object (a string/list): the call cannot be
-                # dispatched as-is. SALVAGE the intent (the name survives) so the
-                # deterministic mirror can re-run it, and record the finding.
-                if raw_name.strip():
+                # Do not salvage a malformed halt re-call to default args.
+                # Outside reformulation the mirror can salvage the intent.
+                if raw_name.strip() and halted_tool is None:
                     _malformed.append({"name": raw_name, "args": {}})
                 st.capability_log.append(capability_log_entry(
                     f"tool.parse_failed:{raw_name or '?'}",
@@ -485,9 +509,27 @@ class InferenceEngine:
                     "error", detail={"reason": "args_not_an_object"},
                 ))
                 continue
-            args.setdefault("symbol", self.symbol)
-            args.setdefault("venue", self.venue)
-            canonical = _normalize_tool_name(raw_name) or raw_name
+            # The host binds the market identity for the whole cycle. A
+            # mismatch is a denied proposal, not a tool outcome or evidence.
+            # The failure-substrate mirror also re-enters this dispatch path.
+            requested_scope = {key: args.get(key, value)
+                               for key, value in cycle_scope.items()}
+            try:
+                scope_matches = Scope(**requested_scope) == self.scope
+            except ValueError:
+                scope_matches = False
+            if not scope_matches:
+                st.capability_log.append(capability_log_entry(
+                    f"tool.denied-scope:{canonical}", cycle_scope, "denied",
+                    detail={"reason": "scope_mismatch", "requested": requested_scope},
+                ))
+                st.dispatched_in_pass += 1
+                if raw_name and raw_name not in st.unexecuted:
+                    st.unexecuted.append(raw_name)
+                round_results.setdefault(canonical, None)
+                continue
+            # Normalize equivalent inputs before downstream tick/store lookups.
+            args.update(cycle_scope)
             # Phase G6 (cadence-arg governance): the FSM authorizes the
             # TOOL at its home; the cadence ARGUMENTS are validated here
             # against the frozen cadence vocabulary (engine.cadence) — the
@@ -528,6 +570,19 @@ class InferenceEngine:
                     args.setdefault("h0", _h0)
                 if _h1:
                     args.setdefault("h1", _h1)
+            # The plan-bound forecast is acquired outside this dispatcher;
+            # a model forecast can earn proof only in the live interpret slot.
+            if canonical == "calc.forward.forecast" and (
+                st.loop_tag != "reasoning" or st.reason_position != POSITION_ORDER.index("interpret")
+            ):
+                st.dispatched_in_pass += 1
+                st.capability_log.append(capability_log_entry(
+                    f"tool.out_of_position:{canonical}", cycle_scope, "denied",
+                    detail={"reason": "forecast_requires_interpret_position"},
+                ))
+                if raw_name not in st.unexecuted:
+                    st.unexecuted.append(raw_name)
+                continue
             # Hard-track positions (reasoning only): a tool belonging to a
             # LATER position than the active one is denied as an
             # out-of-position finding — logged only, never dispatched, never
@@ -564,8 +619,7 @@ class InferenceEngine:
             # executed, never burning a tool round, controller NOT_CALLED.
             if st.loop_tag == "reasoning":
                 try:
-                    from .chain import check_tool_preconditions as _check_pre
-                    _pre_ok, _pre_needs = _check_pre(
+                    _pre_ok, _pre_needs = check_tool_preconditions(
                         canonical, st.accumulated_tool_results)
                 except Exception:
                     _pre_ok, _pre_needs = True, []
@@ -603,6 +657,7 @@ class InferenceEngine:
             # Registry home names (comprehension/evidence) resolve to the
             # merged CONTEXT loop via the charter's REGISTRY_HOME_LOOPS table.
             authorization = None
+            last_denial = None
             for home_loop, home_sub_loop in tool_homes(canonical):
                 home_nested_loop = REGISTRY_HOME_LOOPS.get(home_loop)
                 if home_nested_loop is None:
@@ -622,6 +677,9 @@ class InferenceEngine:
                 if candidate.allowed:
                     authorization = candidate
                     break
+                last_denial = candidate
+            if authorization is None and canonical == "calc.discipline.audit":
+                authorization = last_denial  # the registered validation homes are exclusive
             if authorization is None:
                 authorization = context._authorize_work(
                     st.controller,
@@ -684,9 +742,12 @@ class InferenceEngine:
                     canonical, _supp_log, None, raw_name=raw_name, args=args,
                 )
                 st.dispatched_in_pass += 1
-                round_results[canonical] = None
-                st.accumulated_tool_results[canonical] = None
+                round_results.setdefault(canonical, None)
+                # A suppressed call is not evidence and cannot erase an
+                # earlier success (e.g. the successful halt reformulation).
                 continue
+            if halted_tool is not None:
+                reform_attempted = True
             try:
                 st._round_had_execution = True  # type: ignore[attr-defined]
                 result, tool_log = await context.execute_tool(
@@ -784,13 +845,25 @@ class InferenceEngine:
                 if _ns_key and _ns_key != canonical:
                     round_results[_ns_key] = result_payload
                     st.accumulated_tool_results[_ns_key] = result_payload
+            if (st.loop_tag == "reasoning" and halted_tool is None
+                    and st.reason_position == 0
+                    and canonical in POSITION_TOOLS["assemble"]
+                    and chain_halt_for(st.controller.outcomes, "assemble") is not None):
+                # The foundational refusal stops this batch, not just the next
+                # pass. Record the remaining work without executing it.
+                assembly_halted = True
+                for pending in to_execute[index + 1:]:
+                    name = str(pending.get("name") or pending.get("tool") or "").strip()
+                    if name and name not in st.unexecuted:
+                        st.unexecuted.append(name)
+                break
         st.tool_results.update(round_results)
         st._round_results = round_results  # type: ignore[attr-defined]
         # Deterministic output mirror: a malformed intended call is SALVAGED and
         # re-dispatched through the failure node (the TOOL worker mirrors it via
         # the authorized path), so its result lands in the outcome ledger. The
         # `_mirroring` guard stops the mirrored round from re-salvaging itself.
-        if _malformed and not getattr(st, "_mirroring", False):
+        if _malformed and not assembly_halted and not getattr(st, "_mirroring", False):
             st.tool_intent = {"tool_calls": _malformed}  # type: ignore[attr-defined]
             st.failure_kind = "tool_parse_failed"
             st.failure_detail = f"{len(_malformed)} malformed tool call(s)"
@@ -824,13 +897,7 @@ class InferenceEngine:
             st_chain["missing"] = st_render["missing"]
             st_chain["refused"] = st_render["refused"]
             st_chain["complete"] = st_render["complete"]
-            # The TRACK block above already renders chain status
-            # (done/missing/refused) — chain_block carries only the
-            # actionable steer, never a second status render.
-            chain_block = ""
-            steer = chain_steer(st_render)
-            if steer:
-                chain_block += f"{steer}\n"
+            # Later work must not compete with the active position.
             # Hard-track position: the agent's current third of the track
             # (core-computed from outcomes, never agent claims).
             # Halted track: render the reformulation steer instead of the
@@ -901,8 +968,74 @@ class InferenceEngine:
         # stalled_thinking turn can be recomposed tighter (halved history)
         # instead of repeating the oversized prompt blindly. Defaults carry
         # the production widths.
+        authoring = (st.loop_tag == "reasoning" and st.reason_position >= len(POSITION_ORDER)
+                     and not st.controller.scenario_dispatch_due())
+
         def _compose_followup(round_cap: int = 32_000,
                               history_cap: int = 10_000) -> str:
+            if st.loop_tag == "reasoning" and st.reason_position < len(POSITION_ORDER):
+                from ..tool_schemas import TOOL_ARG_CONTRACTS, build_data_check_block
+                position = POSITION_ORDER[st.reason_position]
+                status = position_status(st.controller.outcomes, position,
+                                         task=ctx.task, scenario=ctx.scenario)
+                names = status["missing"]
+                contracts = "\n".join(f"{name}: {TOOL_ARG_CONTRACTS[name]}"
+                                      for name in names if name in TOOL_ARG_CONTRACTS)
+                from market_service.microstructure.horizon_bridge import supported_horizons
+
+                join = assemble_join_call(st.controller.outcomes)
+                window = join["args"]["window_minutes"]
+                horizon = (st.task_plan or {}).get("forecast_horizon_ms") or 5000
+                if horizon not in supported_horizons():
+                    horizon = 5000
+                horizon_tools = {"calc.forward.fit", "calc.forward.distribution",
+                                 "calc.forward.forecast", "calc.forward.scenario",
+                                 "calc.hypothesis.test"}
+                planned = list(names)
+                if position == "interpret" and not check_tool_preconditions(
+                    "calc.forward.distribution", st.accumulated_tool_results,
+                )[0] and "calc.forward.fit" not in planned:
+                    planned.insert(0, "calc.forward.fit")
+                if position != "assemble" and not coverage.get("P3"):
+                    planned.append("calc.events.absorption")
+                if (position != "assemble"
+                        and not any(x.canonical in ("calc.price.delta", "calc.derived_diagnostic")
+                                    and x.result == "ok" for x in st.controller.outcomes)
+                        and (check_tool_preconditions("calc.price.delta", st.accumulated_tool_results)[0]
+                             or "calc.forward.fit" in planned)):
+                    planned.append("calc.price.delta")
+                calls = []
+                for name in planned[:MAX_DISPATCHES_PER_PASS]:
+                    args = {"window_minutes": window}
+                    if name in horizon_tools:
+                        args["horizon_ms"] = horizon
+                    if name == "calc.forward.scenario":
+                        # Neither a fabricated level nor an empty scenario is
+                        # a template for the user's bound directive.
+                        continue
+                    calls.append({"name": name, "args": args})
+                example = ("Next JSON tool batch (bound horizon/window; preserve the order):\n"
+                           + json.dumps({"phase": "P5", "tool_calls": calls})
+                           if calls and not st.chain_halt else "")
+                return "\n".join([
+                    "REASONING / ANALYSIS — work on the active position only.",
+                    st.task_reminder, st.scenario_reminder, chain_block, contracts, example,
+                    build_data_check_block(st.accumulated_tool_results),
+                    "Return only the JSON tool batch, in one ```json code fence. "
+                    "Do not include example responses or alternative batches.",
+                    "Return one JSON object: phase=P5 and tool_calls (at most "
+                    f"{MAX_DISPATCHES_PER_PASS} objects with name and args). Scope is host-bound; "
+                    "omit symbol and venue. Call the missing links in order. "
+                    "No final answer or hypothesis prose here. A later turn will synthesize.",
+                ])
+            if authoring:
+                from .validation import final_evidence_digest
+
+                return kb.compose_forced_final_prompt(
+                    task=ctx.task, scenario=ctx.scenario, missing=[], closing=False,
+                    evidence_digest=final_evidence_digest(st),
+                    scenario_contract_block=render_status_block(st.scenario_contract, st.controller),
+                )
             return kb.compose_followup_prompt(
             controller=st.controller,
             loop=("context" if st.loop_tag == "evidence" else st.loop_tag),
@@ -937,7 +1070,7 @@ class InferenceEngine:
         # One capability-log entry per cycle; the prompt text repeats until
         # the dispatch executes and flips the tri-state. No extra rounds,
         # no budget spent beyond the scheduled passes.
-        if (st.loop_tag == "reasoning"
+        if (st.loop_tag == "reasoning" and st.chain_halt is None
                 and st.controller.scenario_dispatch_due()):
             _vt, _vh = st.controller.effective_scenario()
             user_prompt_next += (
@@ -959,7 +1092,7 @@ class InferenceEngine:
                     "detail": {"bound_target": _vt, "bound_horizon": _vh},
                 })
         try:
-            raw_next = await self._call_llm(user_prompt_next)
+            raw_next = await self._call_llm(user_prompt_next, authoring=authoring)
             context.record_tier(st)
         except Exception as exc:
             log.exception("pass narration round failed; dispatching to the failure node")
@@ -984,14 +1117,34 @@ class InferenceEngine:
             # `if st.failure_kind: return run_runtime_failure(...)` writes the
             # terminal exactly once.
             raw_next = await context.recover_narration_call(
-                self, ctx, st, retry_prompt,
+                self, ctx, st, retry_prompt, authoring=authoring,
             )
             if raw_next is None:
                 return None
             context.record_tier(st)
         st.llm_calls += 1
         st.passes_per_loop[st.loop_tag] = st.passes_per_loop.get(st.loop_tag, 0) + 1
-        parsed_next = coerce_turn(extract_json_object(raw_next))
+        candidate, extraction = extract_narration_turn(raw_next)
+        shape = (type(candidate["tool_calls"]).__name__
+                 if candidate is not None and "tool_calls" in candidate else "absent")
+        parsed_next = coerce_turn(candidate)
+        if st.loop_tag in ("evidence", "reasoning"):
+            names = [(_normalize_tool_name(c["name"]) or "unknown")
+                     for c in (parsed_next or {}).get("tool_calls") or []]
+            st.capability_log.append(capability_log_entry(
+                "engine.track.turn", {"symbol": self.symbol, "venue": self.venue},
+                "ok" if parsed_next is not None else "error", detail={
+                    "loop": st.loop_tag, "pass": st.passes_per_loop[st.loop_tag],
+                    "position": st.reason_position, "extraction": extraction,
+                    "chars": len(raw_next) if isinstance(raw_next, str) else 0,
+                    "tool_shape": shape, "proposed": names[:MAX_DISPATCHES_PER_PASS],
+                    "proposed_count": len(names),
+                },
+            ))
+            if parsed_next is None and (st.loop_tag == "reasoning" or extraction.startswith("ambiguous")):
+                # An ambiguous follow-up contributes no work or interpretation.
+                # Keep prior receipts, and let the hard track/gate decide.
+                parsed_next = {}
         if parsed_next is None:
             log.warning("pass round parse failed, ending loop")
             st.failure_kind = "parse_failed"

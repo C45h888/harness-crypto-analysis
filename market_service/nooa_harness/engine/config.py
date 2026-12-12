@@ -110,13 +110,13 @@ VALIDATION_RETRY_PASSES = 2
 MAX_DISPATCHES_PER_PASS = AGENTIC_PER_ROUND_CALL_CAP
 
 # SINGLE OWNER for per-turn tool policy in the OUTPUT sequence.
-# synthesize.py ENFORCES this table (collapse dispatches memory.* only;
+# synthesize.py ENFORCES this table (collapse dispatches memory.recall only;
 # derive drops tool_calls); kb.py prompt strings QUOTE it via
 # tool_policy_sentence(). Never restate the policy in prose elsewhere —
 # a second wording is how the output-loop contradiction happened.
-# Values are the allowed tool-name prefixes per turn; () = none.
+# Values are the exact allowed tool names per turn; () = none.
 TURN_TOOL_POLICY: dict[str, tuple[str, ...]] = {
-    "collapse": ("memory.",),
+    "collapse": ("memory.recall",),
     "derive": (),
     "composition": (),
     "finalize": (),
@@ -132,10 +132,10 @@ def tool_policy_sentence(turn: str) -> str:
     dropped); every other turn is tool-free (any tool_calls are dropped).
     """
     allowed = TURN_TOOL_POLICY.get(turn, ())
-    if allowed == ("memory.",):
+    if allowed:
         return (
-            "you MAY return memory.* tool_calls — your own memory reads, "
-            "context only — every other tool is dropped"
+            f"you MAY return {', '.join(allowed)} tool_calls — your own memory "
+            "reads, historical context only — every other tool is dropped"
         )
     return "no tools are available; any tool_calls are dropped"
 # P4 explanation floor — thinner finals are repaired.

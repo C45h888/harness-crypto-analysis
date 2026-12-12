@@ -130,7 +130,7 @@ TOOL_HOME_OPTIONS_OVERRIDES: dict[str, tuple[tuple[str, str], ...]] = {
     "calc.forward.scenario": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.decay.report": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.hypothesis.test": (("reasoning", "analysis"),),
-    "calc.discipline.audit": (("validation", "gate"),),
+    "calc.discipline.audit": (("validation", "gate"), ("validation", "recovery")),
 }
 
 

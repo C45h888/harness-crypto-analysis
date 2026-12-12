@@ -342,6 +342,39 @@ class RunRecordParityTests(unittest.TestCase):
         self.assertIn("- directive.horizon=5m: unsupported horizon", out)
         self.assertIn("targets: 245.30", out)
 
+    def test_revised_scenario_separates_asked_and_evaluated_scope(self):
+        record = self._record()
+        record["deterministic_state"]["scenario_facts"] = {
+            "contract": {"asked_target": "245.30", "asked_horizon": "1h"},
+            "evaluation": {"state": "evaluated", "target_price": "240.0", "horizon": "4h"},
+            "divergence": {"mode": "revision", "target_price": "240.00", "horizon": "4h",
+                           "reason": "the comparison names that alternative"},
+        }
+        # An untrusted prose echo must not set either displayed scope.
+        record["interpretation"]["scenario"].update(target_price="999", horizon="15m")
+        scenario = compose_answer_structured(*answer_inputs_from_record(record))["gate_data"]["scenario"]
+        self.assertEqual((scenario["target"], scenario["horizon"]), ("240.0", "4h"))
+        self.assertEqual((scenario["asked_target"], scenario["asked_horizon"]), ("245.30", "1h"))
+        self.assertEqual(scenario["revision_reason"], "the comparison names that alternative")
+        out = answer_from_record(record)
+        self.assertIn("verdict: reachable\ntarget: 240.0 · horizon: 4h", out)
+        self.assertIn("asked target: 245.30 · asked horizon: 1h", out)
+        self.assertIn("revision reason: the comparison names that alternative", out)
+        self.assertNotIn("999", out)
+
+    def test_unrevised_contract_uses_asked_keys_without_revision_fields(self):
+        record = self._record()
+        state = record["deterministic_state"]
+        state.pop("scenario")
+        state["scenario_facts"] = {
+            "contract": {"asked_target": "245.30", "asked_horizon": "1h"},
+            "evaluation": {"state": "evaluated", "target_price": "245.3", "horizon": "1h"},
+        }
+        scenario = compose_answer_structured(*answer_inputs_from_record(record))["gate_data"]["scenario"]
+        self.assertEqual((scenario["target"], scenario["horizon"]), ("245.30", "1h"))
+        self.assertEqual(set(scenario), {"verdict", "target", "horizon", "cited"})
+        self.assertNotIn("revision reason:", answer_from_record(record))
+
     def test_re_render_is_exact(self):
         record = self._record()
         self.assertEqual(answer_from_record(record), answer_from_record(record))

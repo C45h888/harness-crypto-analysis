@@ -600,7 +600,7 @@ async def signal_and_route_failure(
 
 
 async def recover_narration_call(
-    engine: Any, ctx: Any, st: CycleRuntimeState, prompt: str,
+    engine: Any, ctx: Any, st: CycleRuntimeState, prompt: str, *, authoring: bool = False,
 ) -> str | None:
     """Bounded re-attempt of a failed LLM narration call (the RETRY remediation).
 
@@ -620,6 +620,8 @@ async def recover_narration_call(
         if not outcome.continue_cycle:
             return None
         try:
+            if authoring:
+                return await engine._call_llm(prompt, authoring=True)
             return await engine._call_llm(prompt)
         except Exception as exc:
             st.failure_kind = "narration_failed"

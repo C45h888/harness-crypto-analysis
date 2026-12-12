@@ -143,6 +143,11 @@ async def dispatch_calc_forward_join(
         if not windowed:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no events in ledger"})
+        if not pairs:
+            return None, capability_log_entry(cap.name, scope, "ok", detail={
+                **log, "status": "refused", "reason": "no paired observations",
+                "n_pairs": 0,
+            })
         return {"n_pairs": len(pairs), "exclusion_log": log,
                 "sample": [p.to_dict() for p in pairs[:5]]}, capability_log_entry(
             cap.name, scope, "ok", detail={"n_pairs": len(pairs), **log})

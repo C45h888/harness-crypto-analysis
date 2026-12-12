@@ -95,7 +95,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
       REDIS_STREAM_MAXLEN: ${REDIS_STREAM_MAXLEN:-1200}
-      SYMBOLS: ${SYMBOLS:-SOLUSDT}
+      SYMBOLS: ${SYMBOLS:-${MICROSTRUCTURE_SYMBOL:-SOLUSDT}}
       POLL_SYMBOLS: ${POLL_SYMBOLS:-}
       POLL_SECONDS: ${POLL_SECONDS:-5}
       FLOW_WINDOW_SECONDS: ${FLOW_WINDOW_SECONDS:-300}
@@ -163,9 +163,9 @@ services:
   # inference engine (market_service.nooa_harness.engine.InferenceEngine)
   # lives here and completes all task-directed cycles + artifact reads.
   # One-shot; the wake plane was retired. Use via:
-  #   docker compose --profile tools run --rm ooagent market inference run SOLUSDT --force --task "..."
-  #   docker compose --profile tools run --rm ooagent market read SOLUSDT
-  # Worker fire-ticks (substrate.* tools) require `--profile substrates up -d calculation`.
+  #   docker compose run --rm ooagent market inference run SOLUSDT --venue futures --json
+  #   docker compose run --rm ooagent market inference answer SOLUSDT --venue futures --run-id RUN_UUID
+  # Worker fire-ticks (substrate.* tools) require `docker compose up -d calculation`.
   ooagent:
     build: .
     image: crypto-ai-anal-ooagent:latest
@@ -181,9 +181,10 @@ services:
       REDIS_URL: redis://redis:6379/0
       REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
       REDIS_STREAM_MAXLEN: ${REDIS_STREAM_MAXLEN:-1200}
+      SYMBOLS: ${SYMBOLS:-${MICROSTRUCTURE_SYMBOL:-SOLUSDT}}
       MICROSTRUCTURE_VENUE: ${MICROSTRUCTURE_VENUE:-futures}
       # Worker fire-ticks are requested from the calculation plane, never run
-      # here. Requires `--profile substrates up -d calculation`.
+      # here. Requires `docker compose up -d calculation`.
       CALC_CONTROL_URL: ${CALC_CONTROL_URL:-http://calculation:8041}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       NOOA_MODEL_PROVIDER: ${NOOA_MODEL_PROVIDER:-openai}

@@ -37,6 +37,7 @@ class StreamDelta:
 
     text: str = ""
     thinking: str = ""
+    finish_reason: str | None = None
 
 
 def _delta_texts(chunk: Any) -> StreamDelta:
@@ -63,10 +64,22 @@ def _delta_texts(chunk: Any) -> StreamDelta:
         else:
             text = getattr(delta, "content", None) or ""
             thinking = getattr(delta, "reasoning_content", None) or ""
-        return StreamDelta(text=str(text), thinking=str(thinking))
+        reason = (choices[0].get("finish_reason") if isinstance(choices[0], dict)
+                  else getattr(choices[0], "finish_reason", None))
+        return StreamDelta(text=str(text), thinking=str(thinking), finish_reason=reason)
     except Exception:
         log.debug("unparseable stream chunk; counting zero bytes", exc_info=True)
         return StreamDelta()
+
+
+def direct_authoring_options(llm: Any) -> dict[str, Any]:
+    """MiniMax-M3 supports direct responses; don't send this to other models."""
+    if str(getattr(llm, "model", "")).lower() != "minimax/minimax-m3":
+        return {}
+    config = getattr(llm, "config", None) or {}
+    extra = dict(config.get("extra_body") or {})
+    extra["thinking"] = {"type": "disabled"}
+    return {"extra_body": extra}
 
 
 async def stream_deltas(
@@ -75,6 +88,7 @@ async def stream_deltas(
     messages: list[dict[str, Any]],
     max_tokens: int,
     timeout: float | None = None,
+    authoring: bool = False,
 ) -> AsyncIterator[StreamDelta]:
     """Yield text deltas from a streaming completion (single attempt).
 
@@ -89,8 +103,15 @@ async def stream_deltas(
         raise RuntimeError("litellm is not installed; cannot stream narration")
     config = dict(getattr(llm, "config", None) or {})
     config.pop("timeout", None)
+    model = getattr(llm, "model")
+    if str(model).lower().startswith("minimax/"):
+        # Preserve reasoning on its own channel. Tool/answer parsers must
+        # not have to choose from draft JSON inside visible scratch text.
+        config.setdefault("reasoning_split", True)
+    if authoring:
+        config.update(direct_authoring_options(llm))
     params: dict[str, Any] = {
-        "model": getattr(llm, "model"),
+        "model": model,
         "messages": list(messages),
         "max_tokens": int(max_tokens),
         "stream": True,

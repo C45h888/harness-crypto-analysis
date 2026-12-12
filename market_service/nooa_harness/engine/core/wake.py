@@ -119,7 +119,7 @@ class PromptVariable:
 async def build_manual_wake(
     engine: Any, task: str | None = None,
 ) -> tuple[WakeEnvelope, dict[str, Any]]:
-    """Synthesize a MANUAL wake (the CLI ``--force`` trigger — the only trigger).
+    """Synthesize a manual wake for an explicit CLI run or runner request.
 
     The human trigger IS the invocation — no predicate evaluation, no
     loop, no worker. A directly-injected envelope (caller-constructed)
@@ -478,7 +478,7 @@ async def run_comprehension(
     if _assessment_due:
         try:
             raw_assessment = await engine._call_llm(
-                assessment_prompt(task, directive))
+                assessment_prompt(task, directive), allow_structured=False)
             st.llm_calls += 1
             context.record_tier(st)
             parsed_assessment = coerce_turn(

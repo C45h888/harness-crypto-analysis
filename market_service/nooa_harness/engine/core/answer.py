@@ -24,8 +24,8 @@ Doctrine (binding):
 - Null discipline: a null value renders ``null`` — never zero, never a
   placeholder.
 
-Pure: dicts in, string out. No I/O, no engine imports, no clock — the
-run-record view resolves through the charter owner
+Pure: dicts in, string out. No I/O, no clock — the run-record view
+resolves through the charter owner
 (``runtime.contracts.run_record_of``), so every canonical row reads as one.
 The same purity holds for the answer-turn material builder below: the
 foundation skeleton in, the prompt material out.
@@ -37,6 +37,9 @@ import json
 from typing import Any
 
 from market_service.runtime.contracts import run_record_of
+
+from ..gates import directive_evidence
+from ..predicates import refusal_tool
 
 __all__ = [
     "MISSING",
@@ -165,25 +168,37 @@ def answer_inputs_from_record(
 
     scenario_cfg = ds.get("scenario")
     scenario_cfg = scenario_cfg if isinstance(scenario_cfg, dict) else {}
-    scenario_contract = ((ds.get("scenario_facts") or {}).get("contract")
-                         or ds.get("scenario_contract"))
+    scenario_facts = ds.get("scenario_facts")
+    scenario_facts = scenario_facts if isinstance(scenario_facts, dict) else {}
+    scenario_contract = scenario_facts.get("contract") or ds.get("scenario_contract")
     scenario_contract = scenario_contract if isinstance(scenario_contract, dict) else {}
+    evaluation = scenario_facts.get("evaluation") or ds.get("scenario_evaluation")
+    evaluation = evaluation if isinstance(evaluation, dict) else {}
+    divergence = scenario_facts.get("divergence") or ds.get("scenario_divergence")
+    divergence = divergence if isinstance(divergence, dict) else {}
     scenario_applicable = bool(scenario_cfg or scenario_contract or scenario_block)
+    asked_target = _text(scenario_contract.get("asked_target")
+                         or scenario_cfg.get("target_price")
+                         or scenario_contract.get("target_price")
+                         or scenario_contract.get("target"))
+    asked_horizon = _text(scenario_contract.get("asked_horizon")
+                          or scenario_cfg.get("horizon")
+                          or scenario_contract.get("horizon"))
+    scenario_target = asked_target or _text(evaluation.get("target_price"))
+    scenario_horizon = asked_horizon or _text(evaluation.get("horizon"))
+    revision = {}
+    if divergence.get("mode") == "revision":
+        # A revised verdict answers the evaluated scope, not the original
+        # question. Read both from the engine record, never the prose echo.
+        scenario_target = (_text(evaluation.get("target_price"))
+                           or _text(divergence.get("target_price")) or asked_target)
+        scenario_horizon = (_text(evaluation.get("horizon"))
+                            or _text(divergence.get("horizon")) or asked_horizon)
+        revision = {"asked_target": asked_target, "asked_horizon": asked_horizon,
+                    "revision_reason": _text(divergence.get("reason"))}
 
-    def _has(path: Any, *tokens: str) -> bool:
-        text = str(path or "")
-        return any(token in text for token in tokens)
-
-    scenario_cited = [
-        c for c in evidence
-        if _has(c.get("path"), "calc.scenario.evaluate", "forward_scenario",
-                "calc.forward.scenario")
-    ]
-    directive_cited = [
-        c for c in evidence
-        if _has(c.get("path"), "task_directive", "forward_scenario",
-                "calc.forward.scenario", "calc.scenario.evaluate")
-    ]
+    scenario_cited = [c for c in evidence if _root(c.get("path")) == "calc.scenario.evaluate"]
+    directive_cited = directive_evidence(evidence)
     delta_cited = [
         c for c in evidence
         if _root(c.get("path")) in ("calc.price.delta", "calc.derived_diagnostic")
@@ -198,10 +213,10 @@ def answer_inputs_from_record(
                 "reason": _text(refusal.get("reason")) or "",
             })
     for citation in evidence:
-        if "refusal" in str(citation.get("path") or ""):
+        if refusal_tool(citation.get("path")):
             refusals.append({
                 "source": str(citation.get("path") or ""),
-                "reason": citation.get("interpretation") or "",
+                "reason": _text(citation.get("value")) or "",
             })
 
     adjudication = interp.get("hypothesis_probabilities")
@@ -232,13 +247,11 @@ def answer_inputs_from_record(
         "scenario": {
             "applicable": scenario_applicable,
             "verdict": _text(scenario_block.get("verdict")),
-            "target": _text(scenario_cfg.get("target_price")
-                            or scenario_contract.get("target_price")
-                            or scenario_contract.get("target")),
-            "horizon": _text(scenario_cfg.get("horizon")
-                             or scenario_contract.get("horizon")),
+            "target": scenario_target,
+            "horizon": scenario_horizon,
             "cited": scenario_cited,
             "rationale": _text(scenario_block.get("rationale")),
+            **revision,
         },
         "directive": {
             "kind": _text(directive.get("kind")) or "general",
@@ -511,6 +524,9 @@ def compose_answer_structured(
                       (scenario.get("cited") or []) if isinstance(c, dict)]
             or [_missing(missing_blocks, "scenario.cited")],
         }
+        if "revision_reason" in scenario:
+            scenario_out.update({k: scenario.get(k) for k in
+                                 ("asked_target", "asked_horizon", "revision_reason")})
     else:
         scenario_out = {
             "verdict": f"{NOT_APPLICABLE} (no scenario given)",
@@ -687,6 +703,11 @@ def render_answer(structured: dict[str, Any]) -> str:
     if scenario.get("target") is not None or scenario.get("horizon") is not None:
         lines.append("target: {} · horizon: {}".format(
             scenario.get("target") or MISSING, scenario.get("horizon") or MISSING))
+    if "revision_reason" in scenario:
+        lines.append("asked target: {} · asked horizon: {}".format(
+            scenario.get("asked_target") or "null",
+            scenario.get("asked_horizon") or "null"))
+        lines.append(f"revision reason: {scenario.get('revision_reason') or 'null'}")
     for path in scenario.get("cited") or []:
         lines.append(f"cited: {path}")
     lines.append("")

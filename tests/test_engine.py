@@ -540,11 +540,10 @@ class EngineCycleTests(unittest.IsolatedAsyncioTestCase):
         scenario = {"target_price": "100.50", "horizon": "15m"}
         artifact, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, scenario=scenario)
-        # Comprehension is deterministic and validation stops after the
-        # bounded repair budget (VALIDATION_RETRY_PASSES = 2); the hard track
-        # spends its positions first (the unwalked forward-scenario link costs
-        # one extra steered pass, the forecast proof pass one more).
-        self.assertEqual(meta["llm_calls"], 14)
+        # The forward-scenario link was never executed in its legal home.
+        # Validation reports the structural miss without futile prose turns.
+        self.assertEqual(meta["llm_calls"], 11)
+        self.assertEqual(meta["repairs"], 0)
         self.assertFalse(meta["final_validation"]["passed"])
         self.assertEqual(meta["terminal"], "validation_failed")
         self.assertIsNone(artifact.interpretation)
@@ -1252,6 +1251,9 @@ class ControllerAuthorityTests(unittest.IsolatedAsyncioTestCase):
         turn["scenario"]["exceedance"] = "0"
         turn["scenario"]["fit_status"] = "provisional"
         turn["scenario"]["n_windows_usable"] = 61
+        # Legacy callers can omit the enum, not pass off a refusal as data.
+        turn["evidence"][2]["path"] = "calc.scenario.evaluate → exceedance"
+        turn["evidence"][2]["value"] = "0"
         turn["hypothesis_probabilities"] = {
             "H0": {"probability": "medium", "p": None,
                    "basis_path": "calc.forward.fit → data.status"},
@@ -1261,7 +1263,8 @@ class ControllerAuthorityTests(unittest.IsolatedAsyncioTestCase):
         passed, missing = validate_final_turn(
             turn, self._coverage_all(),
             scenario={"target_price": "100.50", "horizon": "15m"},
-            accumulated={"calc.forward.fit": {"status": "provisional"}})
+            accumulated={"calc.forward.fit": {"status": "provisional"},
+                         "calc.scenario.evaluate": {"exceedance": "0"}})
         self.assertTrue(passed, missing)
 
     # --- controller: classification + tri-state ---

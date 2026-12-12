@@ -46,7 +46,9 @@ from .. import kb
 from .. import gates
 from ..ledger import LedgerKind, ledger_rows, record_entry, render_ledger
 from .chain import (
+    JOIN_TOOL,
     POSITION_ORDER,
+    assemble_join_call,
     base_summary as _base_summary,
     chain_halt_for,
     position_status,
@@ -360,20 +362,26 @@ async def run_reasoning(
     st.controller, _ = context._must_govern(
         st.controller, GovernanceEventKind.OPEN_SUBLOOP, SubLoop.ANALYSIS
     )
-    while (st.passes_per_loop["reasoning"] < LOOP_PASS_BUDGET["reasoning"]
-           and st.llm_calls < AGENTIC_MAX_LLM_TURNS):
-        if not (isinstance(st.parsed_current.get("tool_calls"), list)
-                and st.parsed_current.get("tool_calls")):
-            if st.reason_position >= len(POSITION_ORDER):
-                break  # track complete; candidate stands; validation decides
-            # Floor + retry-reserve guard (Phase 2): the floor steer must not
-            # consume the validation reserve (repairs + forced-final). When
-            # fewer than 4 LLM turns remain, close the track so validation
-            # still has its bounded retries.
+    def has_turn_budget() -> bool:
+        return (st.passes_per_loop["reasoning"] < LOOP_PASS_BUDGET["reasoning"]
+                and st.llm_calls < AGENTIC_MAX_LLM_TURNS)
+
+    last_dispatched = None
+    recovered_join = False
+    while True:
+        # The ceiling bounds new LLM turns, not the tool batch already
+        # returned by the last allowed turn. Dispatch has its own ceiling.
+        calls = st.parsed_current.get("tool_calls")
+        turn_before = st.parsed_current
+        recover = (not calls and not recovered_join and st.chain_halt is None
+                   and st.reason_position == 0 and st.position_hits.get("assemble", 0) > 0
+                   and position_status(st.controller.outcomes, "assemble")["missing"] == [JOIN_TOOL]
+                   and has_turn_budget())
+        if not calls and not recover:
+            if st.reason_position >= len(POSITION_ORDER) or not has_turn_budget():
+                break
             if st.llm_calls >= AGENTIC_MAX_LLM_TURNS - 4:
                 break
-            # Floor: the track is unwalked — steer into another positioned
-            # pass instead of breaking (bounded by the pass/turn ceilings).
             st.dispatched_in_pass = 0
             if await engine._followup_turn(ctx, st) is None:
                 if st.failure_kind:
@@ -381,51 +389,51 @@ async def run_reasoning(
                 break
             continue
         st.dispatched_in_pass = 0
-        await engine._dispatch_turn(ctx, st)
+        before_position = st.reason_position
+        before_log = len(st.capability_log)
+        if recover:
+            recovered_join = True
+            call = assemble_join_call(st.controller.outcomes)
+            st.capability_log.append({
+                "capability": "engine.track.required_dispatch", "result": "ok",
+                "scope": {"symbol": engine.symbol, "venue": engine.venue},
+                "detail": {"origin": "engine_recovery", "position": "assemble",
+                           "tool": JOIN_TOOL, "args": call["args"]},
+            })
+            st.parsed_current = {"tool_calls": [call]}
+        try:
+            await engine._dispatch_turn(ctx, st)
+        finally:
+            if recover:
+                st.parsed_current = turn_before
+        last_dispatched = st.parsed_current
         if st.reason_position < len(POSITION_ORDER):
             active_position = POSITION_ORDER[st.reason_position]
             halt = chain_halt_for(
                 st.controller.outcomes, active_position,
                 task=ctx.task, scenario=ctx.scenario)
-            if halt is not None and st.chain_halt is None:
+            if halt is not None:
                 st.chain_halt = halt
-                freeze_chain(st, ctx.task, ctx.scenario)
-                # Bounded reformulation offer: one followup turn where ONLY
-                # a materially-different re-call of the halted tool can move
-                # the cycle (suppression lifts for new args; everything else
-                # stays denied or frozen). An empty close exits halted.
+                if not has_turn_budget():
+                    break
+                # One bounded offer: the dispatch gate only admits a changed
+                # call of the halted tool. Consume this turn once even when
+                # the retry clears the halt; the next batch needs fresh input.
                 st.dispatched_in_pass = 0
                 reform = await engine._followup_turn(ctx, st)
-
                 if reform is None:
                     if st.failure_kind:
                         return await run_runtime_failure(engine, ctx, st)
                     break
-                if isinstance(reform.get("tool_calls"), list) and reform.get("tool_calls"):
-                    st.dispatched_in_pass = 0
-                    await engine._dispatch_turn(ctx, st)
-                    if chain_halt_for(
-                        st.controller.outcomes, active_position,
-                        task=ctx.task, scenario=ctx.scenario,
-                    ) is None:
-                        st.chain_halt = None
-                        freeze_chain(st, ctx.task, ctx.scenario)
-                        continue  # halt cleared by re-evaluation; resume track
-                engine._name_pending(st)
-                # Leaving the loop with a sub-loop open is illegal under
-                # the membrane (ENTER_LOOP would be denied) — close ANALYSIS
-                # explicitly. This closes the position, not the track: the
-                # visit below is marked incomplete and validation records
-                # the halt for the FSM retry decision.
-                st.controller, _ = context._must_govern(
-                    st.controller, GovernanceEventKind.COMPLETE_SUBLOOP
-                )
-                st.controller = st.controller.record_loop_visit(
-                    "reasoning", st.passes_per_loop["reasoning"],
-                    ("hypothesis", "analysis", "synthesis"),
-                    completed=False,
-                )
-                return None  # validation records the halt; FSM decides retry
+                if not reform.get("tool_calls"):
+                    break
+                await engine._dispatch_turn(ctx, st)
+                last_dispatched = st.parsed_current
+                st.chain_halt = chain_halt_for(
+                    st.controller.outcomes, active_position,
+                    task=ctx.task, scenario=ctx.scenario)
+                if st.chain_halt is not None:
+                    break
             status = position_status(
                 st.controller.outcomes, active_position,
                 task=ctx.task, scenario=ctx.scenario)
@@ -469,11 +477,43 @@ async def run_reasoning(
                     )
                 except Exception:
                     pass
+        st.capability_log.append({
+            "capability": "engine.track.dispatch", "result": "ok",
+            "scope": {"symbol": engine.symbol, "venue": engine.venue},
+            "detail": {
+                "pass": st.passes_per_loop.get("reasoning", 0),
+                "position_before": before_position, "position_after": st.reason_position,
+                "origin": "engine_recovery" if recover else "model",
+                "results": [row.get("result") for row in st.capability_log[before_log:]
+                            if not str(row.get("capability", "")).startswith("engine.")],
+            },
+        })
+        if not has_turn_budget():
+            break
         if await engine._followup_turn(ctx, st) is None:
             if st.failure_kind:
                 return await run_runtime_failure(engine, ctx, st)
             break
-    engine._name_pending(st)
+    if st.parsed_current is not last_dispatched:
+        engine._name_pending(st)
+    if st.reason_position < len(POSITION_ORDER):
+        # A halt or exhaustion closes ANALYSIS, not the unvisited SYNTHESIS.
+        st.controller, _ = context._must_govern(
+            st.controller, GovernanceEventKind.COMPLETE_SUBLOOP
+        )
+        st.controller = st.controller.record_loop_visit(
+            "reasoning", st.passes_per_loop["reasoning"],
+            ("hypothesis", "analysis"), completed=False,
+        )
+        freeze_chain(st, ctx.task, ctx.scenario)
+        gates.close_loop(
+            st, loop=NestedLoop.REASONING, sub_loop=SubLoop.ANALYSIS,
+            disposition=gates.GateDisposition.REFUSED,
+            payload={"reason_position": st.reason_position,
+                     "reason": "chain_halt" if st.chain_halt else "track_incomplete"},
+            segment=_segment,
+        )
+        return None
     _open_once(st, SubLoop.SYNTHESIS)
     # Freeze the steady-track reading at reasoning exit: the validator
     # judges this, not the agent's self-report.

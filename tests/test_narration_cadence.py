@@ -224,6 +224,35 @@ class TestNarrationStreamShim:
         with pytest.raises(RuntimeError):
             asyncio.run(_collect(ns))
 
+    def test_minimax_requests_separate_reasoning_channel(self, monkeypatch):
+        from market_service.nooa_harness.engine import narration_stream as ns
+        fake = _FakeLitellm(chunks=[])
+        monkeypatch.setattr(ns, "litellm", fake)
+
+        async def _run():
+            client = _FakeLLM()
+            client.model = "minimax/MiniMax-M3"
+            return [d async for d in ns.stream_deltas(client, messages=[], max_tokens=10)]
+
+        asyncio.run(_run())
+        assert fake.seen["reasoning_split"] is True
+        assert "extra_body" not in fake.seen
+
+    @pytest.mark.parametrize("model,expected", [("minimax/MiniMax-M3", True), ("minimax/MiniMax-M4", False),
+                                                ("test/model", False)])
+    def test_direct_authoring_targets_only_supported_minimax_model(self, monkeypatch, model, expected):
+        from market_service.nooa_harness.engine import narration_stream as ns
+        fake = _FakeLitellm(chunks=[])
+        monkeypatch.setattr(ns, "litellm", fake)
+
+        async def _run():
+            client = _FakeLLM()
+            client.model = model
+            return [d async for d in ns.stream_deltas(client, messages=[], max_tokens=10, authoring=True)]
+
+        asyncio.run(_run())
+        assert (fake.seen.get("extra_body", {}).get("thinking") == {"type": "disabled"}) is expected
+
     def test_client_config_reused(self, monkeypatch):
         from market_service.nooa_harness.engine import narration_stream as ns
         fake = _FakeLitellm(chunks=[])

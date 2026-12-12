@@ -1,4 +1,4 @@
-"""OUTPUT stage (FINALIZE seam) — non-agentic composition + placement."""
+"""OUTPUT stage (FINALIZE seam) — composition, answer, and placement."""
 
 from __future__ import annotations
 
@@ -7,14 +7,14 @@ import logging
 from dataclasses import replace
 from typing import Any
 
-from market_service.runtime.contracts import CanonicalOutput
+from market_service.runtime.contracts import CanonicalOutput, normalize_confidence, validate_adjudication
 from . import context
 from ..config import LOOP_PASS_BUDGET, SUMMARY_MIN_CHARS
 from ..fsm import GovernanceEvent, GovernanceEventKind
 from ..kb import build_task_workflow, chain_status
-from ..schemas import coerce_turn, extract_json_object
+from ..schemas import coerce_turn, extract_narration_turn
 from ..ledger import LedgerKind, ledger_rows, record_entry, record_finding
-from ..loop_states import LoopStep, NestedLoop, SubLoop
+from ..loop_states import LoopStep, LoopTag, NestedLoop, SubLoop
 from .. import gates
 
 log = logging.getLogger(__name__)
@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 def build_output_frame(
     *, accumulated: dict[str, Any], deterministic_state: dict[str, Any],
     verdict_choice: str | None, delta_required: bool,
+    verdict_probabilities: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Base-level instantiation of the deterministic frame (pure, zero-LLM).
 
@@ -35,8 +36,10 @@ def build_output_frame(
     and whether the ΔP citation is compulsory (CONDITIONAL — only when the
     directive bears targets/invalidations).
     """
-    citable = sorted(k for k in (accumulated or {})
-                     if not str(k).startswith("memory."))
+    heads = {k for k in (accumulated or {}) if not str(k).startswith("memory.")}
+    if "calc.derived_diagnostic" in heads:
+        heads.add("calc.price.delta")
+    citable = sorted(heads)
     state_keys = sorted((deterministic_state or {}).keys())
     vectors = ["verdict", "base", "chain", "proof", "frame", "directive", "gate"]
     if (deterministic_state or {}).get("forecast_result") is not None:
@@ -50,6 +53,7 @@ def build_output_frame(
         "vectors": vectors,
         "known_nulls": known_nulls,
         "verdict_choice": verdict_choice,
+        "verdict_probabilities": verdict_probabilities,
         "delta_required": bool(delta_required),
         "summary_floor": 80,
         "summary_target": SUMMARY_MIN_CHARS,
@@ -105,8 +109,100 @@ def _assemble_authored(
             final["evidence"] = kept
         return final, dropped
     except Exception:
-        log.exception("authored assembly failed open; keeping composed")
-        return dict(composed), []
+        log.exception("authored assembly failed; withholding unchecked evidence")
+        return {**composed, "evidence": []}, ["<evidence assembly failed>"]
+
+
+def _prepare_authored(turn, frame, accumulated, *, controller):
+    """Assemble facts, then omit unpersistable fields without inventing content."""
+    from decimal import Decimal, InvalidOperation
+
+    from ..predicates import refusal_tool, resolve_basis_path
+
+    candidate, trail = _assemble_authored(turn, frame, accumulated)
+    shape_misses = []
+    for field in ("summary", "model_separation"):
+        if candidate.get(field) is not None and not isinstance(candidate[field], str):
+            candidate[field] = None
+            shape_misses.append(f"{field} must be a string")
+    if candidate.get("confidence") is not None:
+        candidate["confidence"] = normalize_confidence(candidate["confidence"])
+        if candidate["confidence"] is None:
+            shape_misses.append("confidence must be low|medium|high")
+    limitations = candidate.get("limitations")
+    if limitations is not None and (not isinstance(limitations, list)
+                                   or not all(isinstance(item, str) for item in limitations)):
+        candidate["limitations"] = ([item for item in limitations if isinstance(item, str)]
+                                    if isinstance(limitations, list) else None)
+        shape_misses.append("limitations must be a list of strings")
+    if candidate.get("hypothesis_probabilities") is not None:
+        try:
+            validate_adjudication(candidate["hypothesis_probabilities"])
+        except ValueError as exc:
+            candidate.pop("hypothesis_probabilities")
+            shape_misses.append(str(exc))
+    evidence = candidate.get("evidence")
+    if isinstance(evidence, list):
+        candidate["evidence"] = []
+        refusals = controller.recorded_tool_refusals()
+        for citation in evidence:
+            path = str(citation.get("path") or "")
+            head = path.partition("→")[0].strip()
+            if refusal_tool(path):
+                if head not in refusals:
+                    trail.append(path)
+                    shape_misses.append(f"{path!r} is not a recorded tool refusal")
+                    continue
+                # The reason text is controller-owned; the model cannot attach
+                # a number or an invented cause to the refusal exception.
+                if citation.get("value") != refusals[head]:
+                    trail.append(f"corrected:{path}")
+                    citation = {**citation, "value": refusals[head]}
+            elif head in accumulated or head == "calc.price.delta":
+                # A plausible current tool name is not evidence. Match both
+                # numeric and textual readings to an actual payload field.
+                try:
+                    numeric = Decimal(str(citation.get("value")))
+                except InvalidOperation:
+                    numeric = None
+                if ((numeric is not None and not numeric.is_finite())
+                        or resolve_basis_path(path, accumulated)[1] is None):
+                    trail.append(path)
+                    # The dropped citation is recorded. The ground gate
+                    # decides whether the remaining evidence still answers
+                    # the directive and can stand on its own.
+                    continue
+            reading = citation.get("interpretation")
+            if not isinstance(reading, str) or not reading.strip():
+                trail.append(str(citation.get("path") or "<empty>"))
+                shape_misses.append("evidence citation requires a non-empty interpretation")
+                continue
+            candidate["evidence"].append(citation)
+    elif evidence is not None:
+        candidate["evidence"] = []
+        shape_misses.append("evidence must be a list of citations")
+    return candidate, trail, list(dict.fromkeys(shape_misses))
+
+
+def _hypothesis_verdict(
+    *, gate_status: str, gate_reasons: list[str], test_result: Any,
+) -> tuple[str, str]:
+    """Keep data quality and the fixed statistical test apart from user claims.
+
+    The test computes E[ΔP|X] > 0 regardless of the supplied H0/H1 labels;
+    neither that statistic nor fit quality decides an arbitrary proposition.
+    """
+    from ..predicates import unwrap_tool_data
+
+    note = f"Data gate {gate_status}"
+    if gate_reasons:
+        note += f" ({';'.join(gate_reasons)})"
+    payload = unwrap_tool_data(test_result)
+    if isinstance(payload, dict) and payload.get("p_value") is not None:
+        note += "; the one-sided forward-return test does not test the authored claim"
+    else:
+        note += "; no result establishes the authored hypothesis"
+    return "inconclusive", note
 
 
 async def run_output(
@@ -124,26 +220,27 @@ async def run_output(
     accumulated_tool_results = gathered.accumulated_tool_results
     tool_results = reasoned.tool_results
     parsed_1, parsed_final = reasoned.parsed_first, reasoned.parsed_final
-    llm_calls, tool_rounds_used = reasoned.llm_calls, reasoned.tool_rounds_used
     repairs_sent, finalize_now = reasoned.repairs_sent, reasoned.finalize_now
-    final_validation, unexecuted = reasoned.final_validation, reasoned.unexecuted
-    phase_coverage = controller.phase_coverage
-    passes_per_loop = dict(reasoned.passes_per_loop or {})
+    final_validation = reasoned.final_validation
     comprehension = reasoned.comprehension
 
-    # --- OUTPUT COMPOSITION PASSES (bounded output budget, non-agentic) ---
-    # One LLM call, tools forbidden: compose the final artifact JSON
-    # strictly from this run's material. Any tool_calls returned are
-    # dropped and logged. Parse failure keeps the staged final.
+    # --- OUTPUT COMPOSITION (bounded passes, recall-only COLLAPSE) ---
     controller, _ = context._must_govern(
         controller, GovernanceEventKind.ENTER_LOOP, NestedLoop.OUTPUT
     )
     controller, _ = context._must_govern(
         controller, GovernanceEventKind.OPEN_SUBLOOP, SubLoop.COMPOSITION
     )
+    # COLLAPSE uses the normal dispatcher, which authorizes against the
+    # runtime controller, not this local output-stage snapshot.
+    ctx.controller = st.controller = controller
+    st.loop_tag = LoopTag.OUTPUT
     staged_final = parsed_final
-    task_workflow = ((deterministic_state.get("plan") or {}).get("workflow")
-                     or deterministic_state.get("task_workflow")
+    plan_state = deterministic_state.get("plan") or {}
+    task_directive = plan_state.get("directive")
+    if task_directive is None:
+        task_directive = deterministic_state.get("task_directive")
+    task_workflow = (plan_state.get("workflow") or deterministic_state.get("task_workflow")
                      or build_task_workflow(task, scenario))
     # Re-anchor the composition to the question asked: the task and the
     # bound directive (with its parse refusals) ride the synthesis material
@@ -152,24 +249,15 @@ async def run_output(
     if task:
         directive_block = (
             "TASK (the question this output answers):\n" f"{task[:2_000]}\n\n"
-            "TASK DIRECTIVE (deterministic parse + assessment disposal — cite "
-            "these as deterministic_state.task_directive / forward_scenario "
-            "paths; preserve refusals as findings, never paraphrased numbers):\n"
-            f"{json.dumps(deterministic_state.get('task_directive'), default=str)[:6_000]}\n\n"
+            "TASK DIRECTIVE (the bound deterministic parse):\n"
+            f"{json.dumps(task_directive, default=str)[:6_000]}\n\n"
         )
-    _sf = deterministic_state.get("scenario_facts") or deterministic_state
-    if (_sf.get("contract") or _sf.get("evaluation")):
+    scenario_facts = deterministic_state.get("scenario_facts") or {}
+    if scenario_facts:
         directive_block += (
             "SCENARIO CONTRACT + EVALUATION (the exact question and the exact "
             "dispatched answer — echo these; never re-scope in composition):\n"
-            "contract: "
-            f"{json.dumps(deterministic_state.get('scenario_contract'), default=str)[:2_000]}\n"
-            "evaluation: "
-            f"{json.dumps(_sf.get('evaluation'), default=str)[:2_000]}\n"
-            + ("divergence: "
-               f"{json.dumps(deterministic_state.get('scenario_divergence'), default=str)[:1_000]}\n"
-               if _sf.get("divergence") else "")
-            + "\n"
+            f"{json.dumps(scenario_facts, default=str)[:6_000]}\n\n"
         )
     # Loop-surface completion (verdict recall): the adjudication decision
     # rows travel with synthesis so composition conforms to the weighed
@@ -198,7 +286,7 @@ async def run_output(
         'scenario': staged_final.get('scenario'),
         'forecast_result': deterministic_state.get('forecast_result'),
         'forward_scenario': deterministic_state.get('forward_scenario'),
-        'task_directive': deterministic_state.get('task_directive'),
+        'task_directive': task_directive,
         # Slice E: frozen base + stage ids ride synthesis so the final
         # grounds base numbers from the ledger, never narration text.
         'base_summary': deterministic_state.get('base_summary'),
@@ -218,64 +306,82 @@ async def run_output(
     # agent authors on top of — citable homes, carried adjudication, and the
     # CONDITIONAL ΔP rule (compulsory only when the directive bears targets).
     verdict_choice = None
+    verdict_probabilities = None
     for _row in reversed(_verdict_rows):
         _pl = _row.get("payload") or {}
         if _pl.get("stage") == "verdict-chosen" and _pl.get("chosen") in ("H0", "H1"):
             verdict_choice = _pl.get("chosen")
+            verdict_probabilities = _pl.get("probabilities")
             break
     _plan = getattr(st, "task_plan", None) or {}
     frame = build_output_frame(
         accumulated=accumulated_tool_results,
         deterministic_state=deterministic_state,
         verdict_choice=verdict_choice,
+        verdict_probabilities=verdict_probabilities,
         delta_required=bool(_plan.get("targets") or _plan.get("invalidations")),
     )
     frame_block = render_frame_block(frame)
     authored: dict[str, Any] | None = None
+    memory_block = ""
     try:
-        maybe_composed = await synthesize_final(
+        authored, memory_block = await synthesize_final(
             engine, ctx, st,
             directive_block=directive_block,
             synthesis_material=_material,
-            accumulated_keys=list(accumulated_tool_results),
+            accumulated_keys=frame["citable_heads"],
             traversal=controller.loop_coverage(),
             chain_line=_chain_line,
             frame=frame,
         )
-        if isinstance(maybe_composed, dict):
-            authored = maybe_composed
     except Exception:
         log.exception("output synthesis failed; keeping staged final")
+    finally:
+        # Dispatch returns an immutable successor with the recall outcome.
+        # Continue output governance from it rather than losing that outcome.
+        controller = ctx.controller = st.controller
     authored_shipped = False
     if authored is not None:
         # ASSEMBLE (deterministic fact-check) + GROUND (relaxed hard gate)
         # on the object that will SHIP — the agent's authentic output.
-        from .synthesize import check_authored_output, memory_context_block
-        authored, _dropped = _assemble_authored(
-            authored, frame, accumulated_tool_results)
-        for _d in _dropped:
-            log.warning("assembly dropped (not frame-backed): %s", _d[:160])
-            record_finding(
-                deterministic_state, "assembly_dropped", str(_d),
-                detail={"reason": "not frame-backed"},
-                segment=getattr(st, "session_id", None))
-        memory_block = memory_context_block(
-            getattr(st, "accumulated_tool_results", None) or accumulated_tool_results)
-        scenario_refused = False
-        try:
-            from ..controller import ScenarioEvalStatus as _SES_auth
-            scenario_refused = controller.scenario_state() is _SES_auth.REFUSED
-        except Exception:
-            pass
-        hard, findings, conflicts = check_authored_output(
-            authored, frame, scenario=scenario,
-            scenario_refused=scenario_refused, final_pass=False)
-        if scenario is not None:
-            try:
-                from .validation import check_scenario_equality as _cse
-                hard += list(_cse(authored, st, ctx))
-            except Exception:
-                log.exception("scenario equality check failed open")
+        from .synthesize import check_authored_output
+        from ..controller import ScenarioEvalStatus
+
+        def prepare(turn):
+            candidate, trail, shape_misses = _prepare_authored(
+                turn, frame, accumulated_tool_results, controller=controller)
+            for marker in trail:
+                record_finding(
+                    deterministic_state, "assembly_dropped", marker,
+                    detail={"reason": "evidence assembly/shape"},
+                    segment=getattr(ctx, "task_id", None))
+            return candidate, trail, shape_misses
+
+        def check(candidate, shape_misses, *, final_pass):
+            hard, findings, conflicts = check_authored_output(
+                candidate, frame, scenario=scenario,
+                scenario_refused=controller.scenario_state() is ScenarioEvalStatus.REFUSED,
+                final_pass=final_pass)
+            accepted_hypothesis = staged_final.get("hypothesis")
+            candidate_hypothesis = candidate.get("hypothesis")
+            if isinstance(accepted_hypothesis, dict) and isinstance(candidate_hypothesis, dict):
+                for side in ("H0", "H1"):
+                    if (accepted_hypothesis.get(side) is not None
+                            and candidate_hypothesis.get(side) != accepted_hypothesis[side]):
+                        (conflicts if final_pass else hard).append(
+                            f"hypothesis.{side} must preserve the validated proposition")
+            if scenario is not None:
+                mismatches = gates.check_scenario_equality(candidate, st, ctx)
+                staged_scenario = staged_final.get("scenario")
+                authored_scenario = candidate.get("scenario")
+                if isinstance(staged_scenario, dict) and isinstance(authored_scenario, dict):
+                    if staged_scenario.get("verdict") != authored_scenario.get("verdict"):
+                        mismatches.append("scenario.verdict must preserve the validated verdict")
+                (conflicts if final_pass else hard).extend(mismatches)
+            return shape_misses + hard, findings, conflicts
+
+        authored, _dropped, shape_misses = prepare(authored)
+        hard, _, _ = check(authored, shape_misses, final_pass=False)
         correction_used = False
         if hard and st.passes_per_loop.get("output", 0) < LOOP_PASS_BUDGET["output"]:
             # ONE correction turn (the spare third output pass): the agent
@@ -286,32 +392,24 @@ async def run_output(
                 engine, st,
                 compose_correction_prompt(
                     task=task, misses=list(hard), authored=authored,
-                    frame_block=frame_block, memory_block=memory_block,
+                    validated_fields={key: staged_final[key] for key in
+                                      ("hypothesis", "hypothesis_probabilities", "scenario")
+                                      if staged_final.get(key) is not None},
+                    frame_block=directive_block + frame_block, memory_block=memory_block,
                 ),
             )
             if raw_fix is not None:
-                correction_used = True
-                fixed = coerce_turn(extract_json_object(raw_fix))
+                fixed = coerce_turn(extract_narration_turn(raw_fix)[0])
                 if isinstance(fixed, dict):
-                    fixed, _fix_dropped = _assemble_authored(
-                        fixed, frame, accumulated_tool_results)
-                    for _d in _fix_dropped:
-                        log.warning("correction assembly dropped: %s", _d[:160])
-                    hard, findings, conflicts = check_authored_output(
-                        fixed, frame, scenario=scenario,
-                        scenario_refused=scenario_refused, final_pass=True)
-                    if scenario is not None:
-                        try:
-                            from .validation import check_scenario_equality as _cse2
-                            conflicts += list(_cse2(fixed, st, ctx))
-                        except Exception:
-                            log.exception("scenario equality check failed open")
-                    authored = fixed
+                    correction_used = True
+                    authored, _fix_dropped, shape_misses = prepare(fixed)
+                    _dropped += _fix_dropped
+        hard, findings, conflicts = check(authored, shape_misses, final_pass=True)
         parsed_final = authored
         authored_shipped = True
         # Honest reporting: the verdict describes the object that SHIPS.
         final_validation = {
-            "passed": not hard,
+            "passed": not hard and not conflicts,
             "missing": list(hard),
             "quality_findings": list(findings),
             "conflicts": list(conflicts),
@@ -346,10 +444,6 @@ async def run_output(
     llm_calls = st.llm_calls
     passes_per_loop = dict(reasoned.passes_per_loop or {})
     passes_per_loop["output"] = st.passes_per_loop.get("output", 0)
-    record_entry(
-        deterministic_state, LedgerKind.OBSERVATION,
-        {"stage": "narration_tiers", "tiers": list(st.llm_tiers)},
-        segment=getattr(ctx, "task_id", None))
     # Composition completed; architecture is a real governed sub-loop.  The
     # placement and memory sub-loops are opened below only when their actual
     # handlers run, so the trace cannot claim work that was merely planned.
@@ -366,15 +460,6 @@ async def run_output(
     }
     # One-home rule: forecast payloads live in calculations + deterministic
     # state only — interpretation carries citation paths, never object copies.
-    # Validator hardening: coerce confidence blends conservatively so the
-    # persisted artifact never stores "low-medium" (contract enum only).
-    try:
-        from market_service.runtime.contracts import normalize_confidence as _norm_conf
-        _coerced = _norm_conf(interpretation.get("confidence"))
-        if interpretation.get("confidence") is not None and _coerced is not None:
-            interpretation["confidence"] = _coerced
-    except Exception:
-        pass
     # If still null after forced final (degrade path only — an authored
     # output ships as authored, flagged, never replaced by older turns),
     # fall back to first round's interpretation.
@@ -388,26 +473,25 @@ async def run_output(
             "model_separation": parsed_1.get("model_separation"),
         }
         parsed_final = parsed_1
-    # Validator hardening (post-fallback): coerce again so fallback path
-    # also persists the contract enum.
-    try:
-        from market_service.runtime.contracts import normalize_confidence as _norm_conf2
-        _coerced2 = _norm_conf2(interpretation.get("confidence"))
-        if interpretation.get("confidence") is not None and _coerced2 is not None:
-            interpretation["confidence"] = _coerced2
-    except Exception:
-        pass
-    # Scenario block rides the interpretation JSON (no migration): the agent's
-    # verdict/probability/rationale over the deterministic requirement.
-    if scenario is not None and isinstance(parsed_final.get("scenario"), dict):
-        interpretation["scenario"] = parsed_final["scenario"]
+    interpretation["confidence"] = normalize_confidence(interpretation.get("confidence"))
+    # Use the accepted scenario facts; derive and answer may only supply prose.
+    staged_scenario = staged_final.get("scenario")
+    if scenario is not None and isinstance(staged_scenario, dict):
+        interpretation["scenario"] = dict(staged_scenario)
     # C2 run-record retention (plan §8 gate 1 — KEEP): the authored
     # adjudication rides the interpretation so the ``answer`` re-render of a
     # past run is EXACT. The composer renders what ships; this only keeps
     # what the agent already wrote in the run record.
-    _adjudication = parsed_final.get("hypothesis_probabilities")
+    # The authored candidate can propose a different vector; the gate has
+    # already recorded the conflict. Do not publish it as the judged vector.
+    _adjudication = staged_final.get("hypothesis_probabilities") if verdict_choice else None
     if isinstance(_adjudication, dict):
-        interpretation["hypothesis_probabilities"] = _adjudication
+        try:
+            validate_adjudication(_adjudication)
+        except ValueError:
+            log.warning("not publishing an invalid adjudication block")
+        else:
+            interpretation["hypothesis_probabilities"] = _adjudication
     # Judged-but-unrendered persistence (no migration — JSON keys only): the
     # judged forward_scenario / hypothesis_evidence ride the interpretation
     # so the canonical answer turn speaks from the FULL judged view, not the
@@ -424,33 +508,13 @@ async def run_output(
     # against the deterministic derivation) — output keeps the agent's block
     # verbatim and computes nothing. The reachability answer lives in
     # interpretation.scenario; hypothesis_verdict below stays evidence-strength.
-    hypothesis = parsed_final.get("hypothesis")
+    hypothesis = staged_final.get("hypothesis")
     if not isinstance(hypothesis, dict) and hypothesis is not None:
         hypothesis = {"raw": hypothesis}
-    beta = (evidence or {}).get("price_impact_fit", {}).get("beta") if isinstance(evidence, dict) else None
-    betastr = str(beta)[:12] if beta is not None else "unknown"
-    if hypothesis is None:
-        if authored_shipped:
-            # Authentic output: the agent's omission ships as omission (the
-            # hard gate already flagged it) — the engine authors nothing.
-            hypothesis_verdict = "inconclusive"
-            verdict_reason = "Agent did not explicitly form H0/H1; calculations split but hypothesis implicit"
-        else:
-            hypothesis = {"H0": f"β ≈ {betastr} ticks/OFI per OFI calculation, AD separately validated", "evidence_refs": ["calc.ofi.intervals", "calc.depth.average"]}
-            hypothesis_verdict = "inconclusive"
-            verdict_reason = "Agent did not explicitly form H0/H1; calculations split but hypothesis implicit"
-    else:
-        if gate_status == "provisional":
-            hypothesis_verdict = "inconclusive"
-            verdict_reason = f"Gate provisional ({';'.join(gate_reasons)}); hypothesis held as derived diagnostic, not shortcut — ΔP diagnostic heteroskedastic"
-        elif gate_status == "validated":
-            hypothesis_verdict = "validated"
-            verdict_reason = "Deterministic fits validated; hypothesis confirmed via split AD/OFI and derived ΔP diagnostic"
-        else:
-            hypothesis_verdict = "invalidated"
-            verdict_reason = "; ".join(gate_reasons)
-        if isinstance(hypothesis, dict) and "H0" in hypothesis:
-            verdict_reason += " ; H0 grounded in track evidence (position-3 formation)"
+    hypothesis_verdict, verdict_reason = _hypothesis_verdict(
+        gate_status=gate_status, gate_reasons=list(gate_reasons),
+        test_result=accumulated_tool_results.get("calc.hypothesis.test"),
+    )
     # Scenario refusal note (not a verdict — validation owns verdicts): when
     # the scenario tool refused, the reachability answer is unevaluated and
     # the reason carries the deterministic cause beside the gate reading.
@@ -502,7 +566,7 @@ async def run_output(
     answer_fallback: str | None = None
     if authored_shipped:
         from .answer import answer_material_from_skeleton
-        from .synthesize import _one_call
+        from .synthesize import OUTPUT_SUMMARY_FLOOR, _one_call
         from ..kb import compose_answer_prompt
         from ..projections import engine_finding_vectors
         # Engine findings attach to the skeleton BEFORE the answer turn:
@@ -552,7 +616,8 @@ async def run_output(
                     "answer turn unrun (pass budget spent or transport failure)")
             else:
                 try:
-                    verbal = coerce_turn(extract_json_object(raw_answer))
+                    verbal = coerce_turn(extract_narration_turn(raw_answer, fields={
+                         "summary", "scenario_rationale", "model_separation", "limitations"})[0])
                 except Exception:
                     verbal = None
                 if not isinstance(verbal, dict):
@@ -562,38 +627,29 @@ async def run_output(
                         log.warning(
                             "answer turn: tool_calls dropped (non-agentic)")
                     _new_summary = verbal.get("summary")
-                    if (isinstance(_new_summary, str)
-                            and _new_summary.strip()):
-                        interpretation["summary"] = _new_summary
-                    if (scenario is not None and isinstance(
-                            interpretation.get("scenario"), dict)):
-                        _new_rationale = verbal.get("scenario_rationale")
-                        if (isinstance(_new_rationale, str)
-                                and _new_rationale.strip()):
-                            interpretation["scenario"]["rationale"] = (
-                                _new_rationale)
+                    if isinstance(_new_summary, str) and _new_summary.strip():
+                        if len(_new_summary.strip()) >= OUTPUT_SUMMARY_FLOOR:
+                            interpretation["summary"] = _new_summary
+                        else:
+                            answer_fallback = "answer summary below floor; kept foundation summary"
                     _new_separation = verbal.get("model_separation")
                     if (isinstance(_new_separation, str)
                             and _new_separation.strip()):
                         interpretation["model_separation"] = _new_separation
                     _new_limitations = verbal.get("limitations")
                     if isinstance(_new_limitations, list):
-                        _kept_limits = [str(item) for item in _new_limitations
-                                        if str(item).strip()]
+                        _kept_limits = [item for item in _new_limitations
+                                        if isinstance(item, str) and item.strip()]
                         if _kept_limits:
                             interpretation["limitations"] = _kept_limits
-                    try:
-                        from market_service.runtime.contracts import (
-                            normalize_confidence as _norm_conf3)
-                        _new_conf = _norm_conf3(verbal.get("confidence"))
-                    except Exception:
-                        _new_conf = None
-                    if _new_conf is not None:
-                        interpretation["confidence"] = _new_conf
     # The verbalization spent the fourth output pass: re-sync the handoff
     # counters so the cycle meta reports what the loop actually spent.
     llm_calls = st.llm_calls
     passes_per_loop["output"] = st.passes_per_loop.get("output", 0)
+    record_entry(
+        deterministic_state, LedgerKind.OBSERVATION,
+        {"stage": "narration_tiers", "tiers": list(st.llm_tiers)},
+        segment=getattr(ctx, "task_id", None))
     if authored_shipped:
         # The answer turn (or its fallback) is ledger truth: the artifact
         # projections overlay it onto the conformance view, so every
@@ -660,19 +716,20 @@ async def run_output(
     answer_text, answer_struct = None, None
     delivery_error = None
     try:
-        from .answer import (
-            answer_from_record, answer_inputs_from_record,
-            compose_answer_structured,
-        )
-        answer_text = answer_from_record(pending.to_dict())
-        if answer_text is not None:
+        if authored_shipped:
+            from .answer import answer_inputs_from_record, compose_answer_structured, render_answer
+
             answer_struct = compose_answer_structured(
                 *answer_inputs_from_record(pending.to_dict()))
+            answer_text = render_answer(answer_struct)
             await engine._deliver_answer(answer_text)
     except Exception as exc:
         log.exception("answer delivery failed")
         delivery_error = f"{type(exc).__name__}: {exc}"
-    delivery_ok = delivery_error is None
+    delivery_ok = answer_text is not None and delivery_error is None
+    no_answer = not authored_shipped
+    # A synthesis degrade can close the cycle with diagnostics, but is not a
+    # successful answer delivery. A failed render or sink is still terminal.
     output = replace(pending, answer_text=answer_text, answer=answer_struct)
 
     # --- PLACE (the canonical output row: run-record bookkeeping) ---
@@ -693,14 +750,15 @@ async def run_output(
     # loop_traversal); this receipt records the WORK, not the SETTLE transition.
     gates.close_loop(
         deterministic_state, loop=NestedLoop.OUTPUT, sub_loop=SubLoop.MEMORY,
-        disposition=(gates.GateDisposition.COMPLETED
-                     if delivery_ok
-                     else gates.GateDisposition.REFUSED),
+        disposition=(gates.GateDisposition.SKIPPED if no_answer else
+                     gates.GateDisposition.COMPLETED if delivery_ok else
+                     gates.GateDisposition.REFUSED),
         steps=(LoopStep.ASSEMBLE, LoopStep.GROUND,
                LoopStep.UNDERSTAND_SURFACE, LoopStep.LOCATE_OUTPUT,
-               LoopStep.PERSIST, LoopStep.CONFIRM,
-               LoopStep.PROPOSE, LoopStep.RESOLVE, LoopStep.SETTLE),
-        payload={"delivered": bool(delivery_ok),
+               LoopStep.PERSIST)
+              + ((LoopStep.CONFIRM,) if delivery_ok else ())
+              + (LoopStep.PROPOSE, LoopStep.RESOLVE, LoopStep.SETTLE),
+        payload={"delivered": delivery_ok,
                  "run_record": "errors" if run_record_errors else "recorded"},
         refs=(output.run_id,),
         segment=getattr(output, "run_id", None),
@@ -714,7 +772,7 @@ async def run_output(
     # projections from the ledger rows written this cycle.
     from ..projections import build_artifact_state
     deterministic_state.update(build_artifact_state(deterministic_state, controller))
-    final_terminal = "settled" if delivery_ok else "delivery_failed"
+    final_terminal = "delivery_failed" if delivery_error else "settled"
     context.set_terminal(deterministic_state, final_terminal)
     deterministic_state["persistence"] = placement
     deterministic_state.update(build_artifact_state(deterministic_state, controller))
@@ -727,10 +785,9 @@ async def run_output(
             "errors": list(run_record_errors),
         },
     )
-    if delivery_ok:
-        # SETTLE is permitted once the ANSWER is confirmed delivered and the
-        # verdicts are recorded. A run-record write is bookkeeping — its
-        # failure never hides a delivered answer nor blocks the settle.
+    if delivery_ok or no_answer:
+        # The relaxed synthesis fallback still settles the validated run;
+        # only delivery_ok represents an answer reaching its surface.
         controller, _ = context._must_govern(
             controller, GovernanceEventKind.SETTLE
         )
@@ -744,7 +801,7 @@ async def run_output(
     controller = controller.record_loop_visit(
         "output", passes_per_loop.get("output", 0),
         ("composition", "architecture", "placement", "memory"),
-        completed=terminal == "settled",
+        completed=terminal == "settled" and delivery_ok,
     )
     ctx.controller = controller
     context.set_terminal(deterministic_state, terminal)
@@ -779,17 +836,18 @@ async def run_output(
         "scenario": scenario,
         "terminal": terminal,
         "answer": answer_text,
-        "delivery": {"delivered": delivery_ok, "error": delivery_error},
+        "delivery": {"delivered": delivery_ok, "error": delivery_error,
+                     **({"status": "no_answer"} if no_answer else {})},
         "run_record_errors": run_record_errors,
-        "unexecuted_tool_calls": unexecuted,
+        "unexecuted_tool_calls": list(st.unexecuted),
         "llm_calls": llm_calls,
         "passes_per_loop": passes_per_loop,
         "comprehension_present": comprehension is not None,
         "gate": gate_status,
         "tool_round": bool(tool_results),
-        "tool_rounds": tool_rounds_used,
+        "tool_rounds": st.tool_rounds_used,
         "repairs": repairs_sent,
-        "phase_coverage": {p: sorted(s) for p, s in phase_coverage.items()},
+        "phase_coverage": {p: sorted(s) for p, s in controller.phase_coverage.items()},
         "final_validation": final_validation,
         "persistence": placement,
     }

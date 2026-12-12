@@ -121,4 +121,5 @@ def test_tool_home_registry_declares_multi_loop_work_explicitly() -> None:
         ("reasoning", "analysis"),
     )
     assert tool_homes("calc.hypothesis.test") == (("reasoning", "analysis"),)
-    assert tool_homes("calc.discipline.audit") == (("validation", "gate"),)
+    assert tool_home("calc.discipline.audit") == ("validation", "gate")
+    assert tool_homes("calc.discipline.audit") == (("validation", "gate"), ("validation", "recovery"))

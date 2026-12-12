@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
+from uuid import UUID
 
 import click
 from click import echo as click_echo
@@ -112,8 +113,14 @@ async def _load_run_record(
 
     Returns ``(source, record)``. Canonical rows only — the pre-canonical
     artifact ledger is retired; rows that predate it are no longer readable.
-    The durable ledger is contacted only when DATABASE_URL is set.
+    Redis has only the latest row for the requested scope, so it can satisfy
+    an exact lookup only if that row has the requested run ID.
     """
+    if run_id is not None:
+        try:
+            run_id = str(UUID(run_id))
+        except ValueError as exc:
+            raise click.BadParameter("expected a run UUID", param_hint="--run-id") from exc
     settings = _settings()
     source = None
     record: dict[str, Any] | None = None
@@ -134,10 +141,11 @@ async def _load_run_record(
             settings.redis_stream_maxlen,
         )
         try:
-            record = await redis.read("inference.latest", 
-                symbol.upper(), venue,
+            latest = await redis.read(
+                "inference.latest", ids={"symbol": symbol.upper(), "venue": venue},
             )
-            source = "redis"
+            if isinstance(latest, dict) and (run_id is None or latest.get("run_id") == run_id):
+                source, record = "redis", latest
         finally:
             await redis.close()
     return source, record
@@ -836,8 +844,10 @@ def inference_group() -> None:
 @inference_group.command("run")
 @click.argument("symbol", default=_default_symbol)
 @click.option("--venue", default=_default_venue)
-@click.option("--force", is_flag=True,
-              help="synthesize a manual wake (the human trigger IS the wake)")
+@click.option("--force", is_flag=True, expose_value=False,
+              help="legacy alias; run already requests a manual wake")
+@click.option("--json", "json_only", is_flag=True,
+              help="emit one JSON result on stdout, without a separate prose preamble")
 @click.option("--task", default=None,
               help="interactive-plane directive: free-text trade hypothesis / "
                    "question the cycle must answer (frames H0/H1, persists on "
@@ -847,9 +857,9 @@ def inference_group() -> None:
                    "level evaluated at --horizon (persists on deterministic_state.scenario)")
 @click.option("--horizon", default="1h", type=click.Choice(["15m", "1h", "4h"]),
               help="scenario horizon for the OFI exceedance distribution (default 1h)")
-def inference_run(symbol: str, venue: str, force: bool, task: str | None,
-                  target: str | None, horizon: str) -> None:
-    """Run ONE task-directed inference cycle now (canonical trigger)."""
+def inference_run(symbol: str, venue: str, task: str | None,
+                  target: str | None, horizon: str, json_only: bool) -> None:
+    """Request one task-directed inference cycle now; no --force needed."""
     from market_service.nooa_harness.inference_runner import run_inference_once
 
     scenario = None
@@ -864,7 +874,8 @@ def inference_run(symbol: str, venue: str, force: bool, task: str | None,
         scenario = {"target_price": str(target_dec), "horizon": horizon}
 
     async def _run() -> dict[str, Any]:
-        return await run_inference_once(symbol, venue=venue, force=force,
+        # The explicit command is the manual wake request, not a gate override.
+        return await run_inference_once(symbol, venue=venue, force=True,
                                         task=task, scenario=scenario)
 
     result = asyncio.run(_run())
@@ -874,7 +885,7 @@ def inference_run(symbol: str, venue: str, force: bool, task: str | None,
         _emit(result)
         raise click.exceptions.Exit(2)
     answer = result.get("answer")
-    if answer:
+    if answer and not json_only:
         # C2 (plan §4.1): the cycle-close stdout surface IS the answer —
         # the operator sees it the moment the run settles. The machine
         # metadata stays beside it as the run-record read-out.

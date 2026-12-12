@@ -1,5 +1,9 @@
 # NOOA Harness Boundary — subordinate runtime module
 
+> For the current `market inference` entry point, hard reasoning track, and
+> canonical answer contract, see [the runtime audit](../../docs/NOOA_RUNTIME_AUDIT.md).
+> The older analyst-suite layout and commands described below are historical.
+
 This directory is the **subordinate** NOOA analyst runtime. It is not the
 market runtime and it is not an execution engine.
 

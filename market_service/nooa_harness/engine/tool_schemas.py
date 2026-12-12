@@ -241,6 +241,8 @@ def _find_nulls(obj: dict[str, Any], prefix: str = "") -> list[str]:
 # prose that can drift.
 
 TOOL_ARG_CONTRACTS: dict[str, str] = {
+    "calc.forward.join": "{window_minutes: 15|30|60}",
+    "calc.price.delta": "{window_minutes: 15|30|60, interval_seconds: 10|15|30, ofi: str(decimal)|null}",
     "calc.forward.forecast": (
         "{horizon_ms: int, window_minutes: 15|30|60}"
     ),
@@ -488,6 +490,8 @@ def build_data_check_block(accumulated: dict[str, Any]) -> str:
             DELTA_TOOL as _DELTA,
             DISTRIBUTION_TOOL as _DIST,
             FIT_TOOL as _FIT,
+            FORECAST_TOOL as _FORECAST,
+            JOIN_TOOL as _JOIN,
             FORWARD_SCENARIO_TOOL as _SCEN,
             HYPOTHESIS_TOOL as _HYP,
         )
@@ -523,7 +527,7 @@ def build_data_check_block(accumulated: dict[str, Any]) -> str:
             f"delta: {'present' if delta_present else 'absent'}",
         ]
         legal: list[str] = []
-        for tool in (_FIT, _DIST, _DELTA, _DECAY, _SCEN, _HYP):
+        for tool in (_JOIN, _FIT, _DIST, _DELTA, _DECAY, _FORECAST, _SCEN, _HYP):
             try:
                 ok, _ = _check(tool, accumulated)
             except Exception:

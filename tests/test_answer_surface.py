@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from click.testing import CliRunner
@@ -104,6 +105,17 @@ class CliCloseSurfaceTests(unittest.TestCase):
         # ...and the machine metadata stays beside it
         self.assertIn('"run_id"', result.output)
 
+    def test_run_json_only_is_one_machine_readable_document(self):
+        fake = {"status": "provisional", "answer": "Authored prose",
+                "record": {"answer": {"summary": "Authored prose"}},
+                "cycle": {"terminal": "settled"}}
+        with patch("market_service.nooa_harness.inference_runner.run_inference_once",
+                   new=AsyncMock(return_value=fake)):
+            result = CliRunner().invoke(
+                market_group, ["inference", "run", "BTCUSDT", "--force", "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(json.loads(result.stdout), fake)
+
     def test_run_without_authored_answer_prints_metadata_only(self):
         fake = {"status": "provisional", "symbol": "BTCUSDT", "venue": "spot",
                 "answer": None, "record": {}, "cycle": {}}
@@ -158,6 +170,48 @@ class AnswerSubcommandTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(seen["run_id"],
                          "00000000-0000-0000-0000-000000000001")
+
+    def _invoke_exact_after_postgres_miss(self, run_id, latest):
+        module = "market_service.commands.nooa_cli_ext"
+        settings = SimpleNamespace(database_url="pg", redis_url="redis",
+                                   redis_key_prefix="test", redis_stream_maxlen=20)
+        postgres = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(),
+                                   read_canonical_output=AsyncMock(return_value=None))
+        redis = SimpleNamespace(read=AsyncMock(return_value=latest), close=AsyncMock())
+        with patch(f"{module}._settings", return_value=settings), patch(
+            f"{module}.PostgresRuntimeStore", return_value=postgres,
+        ), patch(f"{module}.RedisRuntimeStore", return_value=redis):
+            result = CliRunner().invoke(market_group, [
+                "inference", "answer", "BTCUSDT", "--venue", "spot", "--run-id", run_id,
+            ])
+        redis.read.assert_awaited_once_with(
+            "inference.latest", ids={"symbol": "BTCUSDT", "venue": "spot"},
+        )
+        return result
+
+    def test_exact_run_postgres_miss_does_not_render_another_redis_run(self):
+        result = self._invoke_exact_after_postgres_miss(
+            "00000000-0000-0000-0000-000000000001",
+            {"run_id": "00000000-0000-0000-0000-000000000002",
+             "answer_text": "Answer for another run"})
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("no run record", result.output)
+        self.assertNotIn("Answer for another run", result.output)
+
+    def test_exact_run_postgres_miss_accepts_matching_redis_run(self):
+        result = self._invoke_exact_after_postgres_miss(
+            "00000000-0000-0000-0000-00000000000A",
+            {"run_id": "00000000-0000-0000-0000-00000000000a",
+             "answer_text": "Frozen answer for the exact run"})
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.output, "Frozen answer for the exact run\n")
+
+    def test_malformed_run_id_is_a_click_error(self):
+        result = CliRunner().invoke(market_group, [
+            "inference", "answer", "BTCUSDT", "--venue", "spot", "--run-id", "nope",
+        ])
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("expected a run UUID", result.output)
 
     def test_missing_run_record_is_an_honest_error(self):
         result = self._invoke(["inference", "answer", "ETHUSDT"], None)

@@ -6,6 +6,8 @@ No I/O, no state, no runtime imports. This is the leaf both ``gates.py`` and
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
@@ -30,11 +32,29 @@ EVIDENCE_BLOCK_CODES = frozenset(
     {EVIDENCE_NO_PATH, EVIDENCE_NULL_VALUE, EVIDENCE_NO_READING})
 
 
+def finite_decimals_equal(left: Any, right: Any) -> bool:
+    """Compare finite numeric echoes, including zero and negative readings."""
+    try:
+        a, b = Decimal(str(left).strip()), Decimal(str(right).strip())
+    except (InvalidOperation, ValueError):
+        return False
+    return a.is_finite() and b.is_finite() and a == b
+
+
 def unwrap_tool_data(value: Any) -> Any:
     """Unwrap a ToolResult envelope to its ``data`` payload (pure)."""
     if isinstance(value, dict) and "tool" in value and "data" in value:
         return value.get("data")
     return value
+
+
+def refusal_tool(path: Any) -> str | None:
+    """Parse the reserved `<tool> → refusal` citation, not a substring."""
+    head, sep, field = str(path or "").partition("→")
+    head = head.strip()
+    if sep and field.strip() == "refusal" and re.fullmatch(r"[A-Za-z_][\w.-]*", head):
+        return head
+    return None
 
 
 def path_resolves(frame: Any, path: Any) -> bool:
@@ -52,7 +72,7 @@ def path_resolves(frame: Any, path: Any) -> bool:
     # Refusal findings are citable under null discipline — they carry a
     # reason string, never a number, and the strict gate already demands
     # they be recorded (a refusal is a finding, never a failure to repair).
-    if "refusal" in str(path or ""):
+    if refusal_tool(path):
         return True
     if head.split(".")[0] in ("deterministic_state", "ledger", "digest"):
         return True
@@ -62,79 +82,59 @@ def path_resolves(frame: Any, path: Any) -> bool:
             or head in set(frame.get("state_keys") or ()))
 
 
+_FIELD = r"[A-Za-z_][A-Za-z0-9_-]*"
+_INDEX = r"\[[0-9]{1,8}\]"
+_FIELD_PATH = re.compile(rf"(?:{_FIELD}|{_INDEX})(?:\.{_FIELD}|{_INDEX})*")
+_PATH_TOKEN = re.compile(rf"{_FIELD}|{_INDEX}")
+_CITATION_ALIASES = {
+    "calc.forward.forecast": {"y_pred": "forward_target.y_pred"},
+    "calc.forward.fit": {"r2": "estimates.r2", "beta": "estimates.beta"},
+}
+
+
+def _walk_path(data: Any, field: str) -> Any:
+    if not _FIELD_PATH.fullmatch(field):
+        return None
+    for part in _PATH_TOKEN.findall(field):
+        if part.startswith("["):
+            idx = int(part[1:-1])
+            if not isinstance(data, (list, tuple)) or idx >= len(data):
+                return None
+            data = data[idx]
+        elif isinstance(data, dict) and part in data:
+            data = data[part]
+        else:
+            return None
+    return data
+
+
 def resolve_basis_path(
     path: str, accumulated: dict[str, Any] | None,
 ) -> tuple[str | None, str | None, Any]:
-    """Shared citation resolver: ONE place that maps a cited path to truth.
+    """Resolve an exact tool-field path; never search for a token in it.
 
-    Returns ``(head, field, truth)`` — ``head`` the tool root, ``field`` the
-    exact payload field, ``truth`` its live value. ``(None, None, None)``
-    means unresolvable (unknown head, unknown field, or null payload) and
-    callers SKIP, never block. Field-segmented throughout: ``comparator.*``
-    resolves inside the univariate baseline dict only, top-level names inside
-    the multivariate payload only — the run-6 false positive (baseline value
-    compared against multivariate truth) is structurally impossible here.
-    Owned by chain.py; echo, adjudication, and assembly all resolve through
-    this function so the three can never disagree on what a path means.
+    A leading ``data`` is optional. Documented single-field shorthands
+    resolve only to their specified subtree, never to an unrelated field.
     """
-    try:
-        import re as _re
-        acc = accumulated if isinstance(accumulated, dict) else {}
-        head = str(path or "").split("→")[0].strip()
-        segs = [s for s in _re.split(r"[.→/\s]+",
-                                     str(path or "").split("→", 1)[-1].lower()) if s]
-        data = unwrap_tool_data(acc.get(head))
-        if not isinstance(data, dict):
-            return None, None, None
-        if head == "calc.forward.fit":
-            comp = data.get("comparator")
-            comp = comp if isinstance(comp, dict) else {}
-            if "comparator" in segs:
-                for key, val in comp.items():
-                    if key.lower() in segs and val is not None:
-                        return head, key, val
-                return None, None, None
-            est = data.get("estimates")
-            est = est if isinstance(est, dict) else {}
-            top = {"status": data.get("status"),
-                   "r2": data.get("r2", est.get("r2")),
-                   "train_r2": data.get("train_r2"),
-                   "oos_r2": data.get("oos_r2"),
-                   "oos_rmse": data.get("oos_rmse"),
-                   "oos_mae": data.get("oos_mae"),
-                   "baseline_oos_r2": data.get("baseline_oos_r2"),
-                   "beta": data.get("beta", est.get("beta"))}
-            for key in ("baseline_oos_r2", "train_r2", "oos_rmse",
-                        "oos_mae", "oos_r2", "r2", "status", "beta"):
-                if key in segs and top.get(key) is not None:
-                    return head, key, top.get(key)
-            if "betas" in segs:
-                betas = data.get("betas")
-                if isinstance(betas, dict):
-                    for seg in segs:
-                        if seg in betas:
-                            return head, f"betas.{seg}", betas[seg]
-            return None, None, None
-        if head == "calc.forward.distribution":
-            for key in ("expected_delta", "pi_95_lo", "pi_95_hi",
-                        "p_ge_theta", "p_ge_zero", "status"):
-                if key in segs and data.get(key) is not None:
-                    return head, key, data.get(key)
-            return None, None, None
-        if head == "calc.forward.forecast":
-            ft = data.get("forward_target") or {}
-            if "y_pred" in segs and isinstance(ft, dict) \
-                    and ft.get("y_pred") is not None:
-                return head, "y_pred", ft.get("y_pred")
-            return None, None, None
-        if head == "calc.scenario.evaluate":
-            for key in ("required_ofi", "exceedance"):
-                if key in segs and data.get(key) is not None:
-                    return head, key, data.get(key)
-            return None, None, None
+    head, _, field = str(path or "").partition("→")
+    head, field = head.strip(), field.strip()
+    if not head or head.startswith("memory.") or not isinstance(accumulated, dict):
         return None, None, None
-    except Exception:
-        return None, None, None
+    canonical = "calc.derived_diagnostic" if head == "calc.price.delta" else head
+    data = unwrap_tool_data(accumulated.get(canonical, accumulated.get(head)))
+    if field.startswith("data."):
+        field = field[5:]
+    elif field.startswith("data["):
+        field = field[4:]
+    value = _walk_path(data, field)
+    if value is None and isinstance(data, dict) and field not in data:
+        alias = _CITATION_ALIASES.get(head, {}).get(field)
+        if alias is not None:
+            value = _walk_path(data, alias)
+    # A single OFI interval is unambiguous. A series requires an index.
+    if value is None and isinstance(data, list) and len(data) == 1 and head == "calc.ofi.intervals":
+        value = _walk_path(data[0], field)
+    return (head, field, value) if value is not None else (None, None, None)
 
 
 def classify_evidence(entry: Any, frame: Any = None) -> str:
@@ -151,7 +151,7 @@ def classify_evidence(entry: Any, frame: Any = None) -> str:
     path = str(entry.get("path") or "").strip()
     if not path:
         return EVIDENCE_NO_PATH
-    if entry.get("value") is None and "refusal" not in path:
+    if entry.get("value") is None and not refusal_tool(path):
         return EVIDENCE_NULL_VALUE
     if frame is not None and not path_resolves(frame, path):
         return EVIDENCE_UNBACKED

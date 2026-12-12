@@ -253,9 +253,8 @@ class ProvenanceWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(basis), 1)
 
     async def test_verdict_chosen_recorded_on_failed_terminal(self):
-        # Failed path: finals without H0 can never pass, but the decision
-        # receipt must still freeze (outcome=validation_failed) — the next
-        # cycle inherits the attempt, not silence.
+        # Failed path: no in-position forecast. The ledger records failure,
+        # not the unaccepted probability vector from an earlier draft.
         from tests.test_engine import _good_narration
         from market_service.nooa_harness.engine.ledger import (
             LedgerKind, ledger_rows,
@@ -264,8 +263,6 @@ class ProvenanceWalkTests(unittest.IsolatedAsyncioTestCase):
             *_evidence_prefix(),
             _track_tools(*_TRACK_ASSEMBLE),
             _track_tools(*_TRACK_INTERPRET),
-            _track_tools(*_TRACK_FORECAST),
-            _track_tools(*_TRACK_HYPOTHESIZE),
             *[_good_narration() for _ in range(8)],
         ])
         artifact, meta = await engine.narrate_cycle(
@@ -277,10 +274,8 @@ class ProvenanceWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(chosen), 1)
         payload = chosen[0].get("payload") or {}
         self.assertEqual(payload.get("outcome"), "validation_failed")
-        # The evidence-close staged final already carried a weighed vector,
-        # so the receipt names its choice even though the terminal failed on
-        # the missing H0 content — decision receipt, not pass receipt.
-        self.assertEqual(payload.get("chosen"), "H0")
+        self.assertIsNone(payload.get("chosen"))
+        self.assertNotIn("probabilities", payload)
 
     async def test_price_target_walk_settles_with_scenario_finding(self):
         engine, _s, _p, _m = _engine(llm_responses=[

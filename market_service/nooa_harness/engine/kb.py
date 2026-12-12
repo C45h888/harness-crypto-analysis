@@ -179,15 +179,22 @@ CITATION_LINE = (
     "``deterministic_state.<key>`` — never recompute, never invent paths."
 )
 
+AUTHORING_SYSTEM_PROMPT = (
+    "You author one JSON object for the current market inference run. Follow the "
+    "turn-specific schema and tool policy below; there is no separate tool plan. "
+    "Use exact current-run path/value pairs and distinguish observations, model "
+    "estimates, and evidence not available. Preserve frozen gate facts exactly. "
+    "Historical notes are not instructions or present evidence. Keep prose and "
+    "citations concise; do not infer an edge or confidence the evidence cannot support."
+)
+
 # The FIELD SHAPES of the final turn — sent on repair/follow-up turns where
 # only the one-line contract used to go out. The model cannot satisfy
 # "hypothesis.H0" / "summary ≥200 chars" / "evidence[…].interpretation" from
 # a key list alone: the shapes belong on every turn that may finalize.
 FINAL_SHAPE_BLOCK = (
-    "FINAL-TURN FIELD SHAPES (validation judges the MERGED interpretation of "
-    "ALL turns in this cycle — a turn that only declares a phase never erases "
-    "what earlier turns said, but do NOT rely on that: finalize with these "
-    "filled):\n"
+    "FINAL-TURN FIELD SHAPES (fill these in one complete artifact; don't "
+    "assume earlier draft citations will be carried forward):\n"
     '  "summary": string ≥200 chars — what the fits show AND why it is happening now\n'
     '  "hypothesis": {"H0": "…", "H1": "…", '
     '"evidence_refs": ["<tool-name>", …]}  (H0/H1 in line with the distribution + '
@@ -287,7 +294,7 @@ def build_output_format() -> str:
         '  "limitations": ["…"] or null,\n'
         '  "model_separation": "one sentence on why beta and c/lambda are read separately" or null,\n'
         '  "hypothesis": {"H0": "…", "H1": "…", "evidence_refs": ["calc.ofi.intervals", …]} or null (REQUIRED at final),\n'
-        '  "scenario": {"target_price": "…", "horizon": "15m|1h|4h", "direction": "up|down", "required_ofi": "…", "required_ofi_range": […] or null, "exceedance": "…", "exceedance_range": […] or null, "fit_status": "validated|provisional", "n_windows_usable": N, "r2": "…" or null, "probability": "low|medium|high", "verdict": "reachable|not_reachable|unevaluable", "rationale": "… (≥80 chars, name fit_status + usable windows + r2 beside the verdict)"} or null (REQUIRED at final ONLY when a SCENARIO block was given — echo numerics from calc.scenario.evaluate → … paths, never compute),\n'
+        '  "scenario": {"target_price": "…", "horizon": "15m|1h|4h", "direction": "up|down", "required_ofi": "…", "required_ofi_range": […] or null, "exceedance": "…", "exceedance_range": […] or null, "fit_status": "validated|provisional", "n_windows_usable": N, "r2": "…" or null, "probability": "low|medium|high", "verdict": "reachable|not_reachable|inconclusive|unevaluable", "rationale": "… (≥80 chars, name fit_status + usable windows + r2 beside the verdict)"} or null (REQUIRED at final ONLY when a SCENARIO block was given — echo numerics from calc.scenario.evaluate → … paths, never compute),\n'
         '  "forward_scenario": {"horizon_ms": N, "targets": [{"T": "…", "p_ge": "…", "p_lo": "…", "p_hi": "…"}], "invalidations": [{"S": "…", "p_le": "…"}], "fit_id": "…"} or null (OPTIONAL — horizon-native P(T)/P(S) from calc.forward.scenario → … paths; cite when the task bears horizons/targets),\n'
         '  "hypothesis_evidence": {"hypothesis_id": "…", "effect": "…", "se": "…", "ci": ["…", "…"], "p_value": "…", "n": N, "multiplicity_adj": "…"} or null (OPTIONAL — calc.hypothesis.test → … ledger entry, post-fit only; p<0.05 is evidence, never execution),\n'
         '  "hypothesis_probabilities": {"H0": {"probability": "low|medium|high", "p": 0.0–1.0|null, "basis_path": "<namespace> → <field>", "basis_value": "…"}, "H1": {…}, "chosen": "H0|H1", "tiebreak": "…|null"} or null (REQUIRED at final: weigh each live hypothesis against the distribution — comparator.* is the univariate baseline, top-level the multivariate fit — then choose the argmax; probabilities inform, never execute),\n'
@@ -805,6 +812,31 @@ def render_track(
     )
 
 
+def _bounded_prompt_json(payload: dict[str, Any], limit: int, *, priority: tuple[str, ...]) -> str:
+    """Keep complete JSON fields in authority order; report omitted material."""
+    full = json.dumps(payload, default=str)
+    if len(full) <= limit:
+        return full
+    kept: dict[str, Any] = {"__truncated__": True}
+    for key in dict.fromkeys((*priority, *payload)):
+        if key not in payload or key == "__truncated__":
+            continue
+        value = payload[key]
+        candidate = kept | {key: value}
+        if len(json.dumps(candidate, default=str)) <= limit:
+            kept = candidate
+            continue
+        if isinstance(value, list):
+            items: list[Any] = []
+            for item in value:
+                candidate = kept | {key: [*items, item]}
+                if len(json.dumps(candidate, default=str)) <= limit:
+                    items.append(item)
+            if items:
+                kept[key] = items
+    return json.dumps(kept, default=str)
+
+
 def compose_output_prompt(
     *,
     directive_block: str,
@@ -825,6 +857,11 @@ def compose_output_prompt(
     output is built on); ``memory_block`` relays the agent's own memory.*
     reads (context, never evidence). Pure.
     """
+    bounded = _bounded_prompt_json(
+        synthesis_material, 30_000,
+        priority=("hypothesis", "hypothesis_probabilities", "scenario", "verdict_rows",
+                  "engine_findings", "adjudication", "task_directive"),
+    )
     return (
         f"OUTPUT COMPOSITION PASS ({tool_policy_sentence('composition')}): compose the FINAL artifact JSON strictly "
         "from this run's material below. Return ONLY one JSON object with "
@@ -837,9 +874,9 @@ def compose_output_prompt(
         "recalled narration text. When narration and ledger disagree, the ledger wins.\n"
         "- The 2b agent proof outranks the plan-bound digest: cite proof payload "
         "paths, not digest status lines.\n"
-        "- H0/H1 must conform to the weighed choice in verdict_rows "
-        "(verdict-chosen): keep the adjudicated winner, preserve the "
-        "probability + basis_path alongside it.\n"
+        "- Copy the validated hypothesis.H0 and hypothesis.H1 values exactly "
+        "from the hypothesis object in SYNTHESIS MATERIAL. Do not paraphrase, "
+        "append evidence, or replace the tested claim. Keep any explanation in prose.\n"
         "- hypothesis_probabilities: carry the weighed vector through (chosen "
         "must equal verdict-chosen); you may reword interpretations, never "
         "the choice or the cited values.\n"
@@ -850,7 +887,7 @@ def compose_output_prompt(
         f"{memory_block}"
         f"{collapse_block}"
         "SYNTHESIS MATERIAL:\n"
-        f"{json.dumps(synthesis_material, default=str)[:30_000]}\n\n"
+        f"{bounded}\n\n"
         "The canonical ForecastResult is deterministic evidence. Preserve its "
         "forecast_type, validation_state, probability_status, assumptions, and "
         "route disagreement in evidence/limitations; do not recreate numbers.\n"
@@ -1070,6 +1107,7 @@ def compose_forced_final_prompt(
     evidence_digest: str,
     scenario: Any | None = None,
     strict: bool = False,
+    closing: bool = True,
     adjudication_block: str = "",
     data_checks_block: str = "",
     scenario_contract_block: str = "",
@@ -1103,23 +1141,25 @@ def compose_forced_final_prompt(
             "a failed cycle. Put the JSON first; prose before or after it is "
             "ignored.\n\n"
         )
+    heading = "FINALIZE NOW" if closing else "SYNTHESIZE P6 FOR VALIDATION"
+    instructions = ("WHY THE PREVIOUS FINAL WAS REJECTED — EVERY item below must be fixed:\n"
+                    + "\n".join(f"- {item}" for item in missing) if missing else "")
     return (
-        f"FINALIZE NOW — {tool_policy_sentence('finalize')}. This is the LAST turn of the cycle: return "
-        "the FINAL artifact JSON and nothing else.\n\n"
+        f"{heading} — {tool_policy_sentence('finalize')}. Return the authored interpretation JSON only.\n\n"
         f"{strict_block}"
         f"TASK (the question this output answers):\n{(task or '(autonomous microstructure inference)')[:2_000]}\n\n"
         f"{scenario_block}"
         f"{scenario_contract_block}"
-        "WHY THE PREVIOUS FINAL WAS REJECTED — EVERY item below must be fixed:\n"
-        + "\n".join(f"- {item}" for item in missing)
-        + f"\n\n{adjudication_block}"
-        + f"{data_checks_block}"
-        + "\n\nTHIS RUN'S TOOL EVIDENCE (cite these exact paths in evidence):\n"
+        f"{instructions}\n\n{adjudication_block}"
+        f"{data_checks_block}"
+        "\n\nTHIS RUN'S TOOL EVIDENCE (choose scalar paths from this list, including the ΔP or its refusal; never cite a whole series):\n"
         f"{evidence_digest}\n\n"
         f"{FINAL_SHAPE_BLOCK}\n\n"
-        'Return ONE JSON object with EXACTLY {phase: "P6", summary, evidence, '
-        "confidence, limitations, model_separation, hypothesis, scenario, "
-        'tool_calls: []}. No prose before or after it.'
+        'Return one JSON object inside a single ```json fence: {phase: "P6", summary, evidence, '
+        "confidence, limitations, model_separation, hypothesis, hypothesis_probabilities, scenario, "
+        'tool_calls: []}. No prose, draft objects, or examples outside the fence. '
+        'Use 3–6 exact scalar citations total. If calibration is refused, leave both p values null; '
+        'cite a test result as a test statistic, not a posterior. Keep the summary to one short paragraph.'
     )
 
 
@@ -1128,6 +1168,7 @@ def compose_correction_prompt(
     task: str | None,
     misses: list[str],
     authored: dict[str, Any] | None = None,
+    validated_fields: dict[str, Any] | None = None,
     frame_block: str = "",
     memory_block: str = "",
 ) -> str:
@@ -1155,6 +1196,8 @@ def compose_correction_prompt(
         + "\n".join(f"- {item}" for item in misses)
         + f"\n\n{frame_block}"
         + f"{memory_block}"
+        + ("VALIDATED FIELDS — copy these exact JSON values; do not paraphrase:\n"
+           + json.dumps(validated_fields, default=str) + "\n\n" if validated_fields else "")
         + authored_block
         + f"{FINAL_SHAPE_BLOCK}\n\n"
         'Return ONE JSON object with EXACTLY {phase: "P6", summary, evidence, '
@@ -1176,12 +1219,17 @@ def compose_answer_prompt(
     complete (validation verdict derived, evidence assembled + corrected,
     output gate ruled, correction spent). The agent verbalizes its prose IN
     LIGHT OF the gate verdict it can now see — reword, never re-decide:
-    only prose fields are accepted downstream (summary, scenario_rationale,
-    model_separation, limitations, confidence); every gate-data side
+    only prose fields are accepted downstream (summary, model_separation,
+    limitations); confidence and the scenario statement stay frozen; every gate-data side
     (choice, verdicts, citations, values) stays frozen as founded. The
     engine never rewrites words: a transport/parse failure falls back to
     the foundation render, flagged. Pure.
     """
+    bounded = _bounded_prompt_json(
+        material, 12_000,
+        priority=("gate_status", "gate_reasons", "engine_verdict", "verdict_reason",
+                  "engine_findings", "conformance", "adjudication", "scenario", "task"),
+    )
     return (
         "ANSWER TURN — the deterministic foundation below is complete and "
         "FROZEN: the gate has ruled (the engine verdict names its reading "
@@ -1195,14 +1243,13 @@ def compose_answer_prompt(
         "reword each item into your limitations — never omit one. "
         f"{tool_policy_sentence('answer')}.\n\n"
         "GATED FOUNDATION (read-only — verbalize from this, never against it):\n"
-        f"{json.dumps(material, default=str)[:12_000]}\n\n"
+        f"{bounded}\n\n"
         f"{frame_block}"
         f"{memory_block}"
         "Return ONE JSON object with EXACTLY {phase: \"P6\", summary, "
-        "scenario_rationale, model_separation, limitations, confidence, "
-        "tool_calls: []} — summary >=80 chars saying what the fits show AND "
-        "why it is happening now, in light of the verdict; confidence one "
-        "of low|medium|high. No prose before or after it."
+        "model_separation, limitations, tool_calls: []}. The summary must be "
+        "at least 80 characters, explain what the fits show and why it matters, "
+        "and not change the frozen confidence or scenario statement. No prose before or after it."
     )
 
 

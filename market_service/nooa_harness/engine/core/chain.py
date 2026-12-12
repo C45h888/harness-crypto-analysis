@@ -361,6 +361,20 @@ POSITION_BLURB: dict[str, str] = {
 }
 
 
+def assemble_join_call(outcomes: Any) -> dict[str, Any]:
+    """Use the window already used by the bases (or the executor default)."""
+    windows = []
+    for tool in (OFI_TOOL, AD_TOOL):
+        for outcome in reversed(tuple(outcomes or ())):
+            if (outcome.canonical == tool and outcome.result == "ok"
+                    and not outcome.refused):
+                window = (outcome.args or {}).get("window_minutes", 30)
+                if window in (15, 30, 60):
+                    windows.append(window)
+                break
+    return {"name": JOIN_TOOL, "args": {"window_minutes": min(windows, default=30)}}
+
+
 def position_steer(status: dict[str, Any]) -> str:
     """Steer for one reasoning position (deterministic, core-owned)."""
     position = status.get("position", "")
@@ -370,9 +384,9 @@ def position_steer(status: dict[str, Any]) -> str:
             f"Still missing in {position}: {', '.join(status['missing'])} — "
             "call each missing link before anything else.")
     for entry in status.get("refused") or []:
-        parts.append(
-            f"{entry.get('tool')} refused ({entry.get('reason')}) — the track halts "
-            "here; record the refusal as a finding and stop dispatching.")
+        consequence = ("the track halts on this foundation" if position == "assemble" else
+                       "record the refusal; reform the inputs if it blocks a prerequisite")
+        parts.append(f"{entry.get('tool')} refused ({entry.get('reason')}) — {consequence}.")
     return "\n".join(p for p in parts if p)
 
 
@@ -670,10 +684,9 @@ def build_hypothesis_frame(
             pi_hi = dist.get("pi_95_hi")
             p_ge_zero = dist.get("p_ge_zero")
         fit_status = fit.get("status") if isinstance(fit, dict) else None
-        prompt_text = (task or "").strip()
-        prompt_bearing = bool(targets or invalidations or seed_h0 or prompt_text)
-        # H0/H1 construction: prompt-anchored when bearing, data-driven
-        # when empty/irrelevant.
+        # Task wording is not itself a directional premise. Only a bound
+        # price level or explicit hypothesis seed can define a proposition.
+        prompt_bearing = bool(targets or invalidations or seed_h0)
         if targets or invalidations:
             t_vals = [str(t.get("value")) for t in targets if isinstance(t, dict)]
             s_vals = [str(s.get("value")) for s in invalidations if isinstance(s, dict)]
@@ -687,10 +700,6 @@ def build_hypothesis_frame(
             h0 = seed_h0
             h1 = str((seed or {}).get("H1") or "NOT H0").strip() or "NOT H0"
             basis = "directive_seed"
-        elif prompt_text:
-            h0 = f"No exploitable move in the direction {prompt_text[:120]!r} implies"
-            h1 = f"{prompt_text[:120]} — data supports a directional read"
-            basis = "prompt_text"
         else:
             # Autonomous: data builds the hypothesis.
             direction = "flat"

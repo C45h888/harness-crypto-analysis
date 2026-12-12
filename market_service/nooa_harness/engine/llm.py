@@ -95,8 +95,13 @@ async def call_narration_llm(
     user_prompt: str,
     *,
     system_prompt: str | None = None,
+    allow_structured: bool = True,
+    authoring: bool = False,
 ) -> str:
     """One narration LLM call — structured probe + 4-tier extraction.
+
+    Only narration-shaped turns may opt into NarrationTurn. Assessment,
+    collapse, and answer rewording have their own prompt-level contracts.
 
     The structured attempt is paid only while the process-level probe flag
     allows it; once a backend refuses ``output_model=NarrationTurn``, the
@@ -151,8 +156,12 @@ async def call_narration_llm(
         _timeout_kw: dict[str, Any] = {"timeout": timeout_s}
     else:
         _timeout_kw = {}
-    if (NarrationTurn is not None and _STRUCTURED_OK is not False
-            and structured_output_enabled()):
+    if authoring:
+        from .narration_stream import direct_authoring_options
+
+        _timeout_kw.update(direct_authoring_options(llm))
+    if (allow_structured and not authoring and NarrationTurn is not None
+            and _STRUCTURED_OK is not False and structured_output_enabled()):
         try:
             response = await asyncio.wait_for(
                 llm.acall(
@@ -334,6 +343,7 @@ async def call_narration_llm_streaming(
     engine: Any | None = None,
     turn_ref: str = "narration",
     correlation_id: str | None = None,
+    authoring: bool = False,
 ) -> str:
     """One supervised narration turn over SSE (Signal B transport).
 
@@ -404,6 +414,7 @@ async def call_narration_llm_streaming(
 
     await _beat("started", 0)
     text_parts: list[str] = []
+    finish_reason = None
     bytes_in = 0
     shape_formed = False
     last_beat_at = time.monotonic()
@@ -412,6 +423,7 @@ async def call_narration_llm_streaming(
         stream = stream_deltas(
             llm, messages=messages,
             max_tokens=narration_max_tokens(), timeout=absolute_cap,
+            authoring=authoring,
         )
         while True:
             try:
@@ -425,6 +437,8 @@ async def call_narration_llm_streaming(
                             cause=f"no chunk for {_CADENCE_BYTE_GAP_S:.0f}s")
                 raise _stalled("stalled_no_bytes", bytes_in) from None
             text_parts.append(delta.text or "")
+            if delta.finish_reason in {"stop", "length", "tool_calls", "content_filter"}:
+                finish_reason = delta.finish_reason
             bytes_in += len(delta.text or "") + len(delta.thinking or "")
             now = time.monotonic()
             if (bytes_in - last_beat_bytes >= _HEARTBEAT_BYTES
@@ -460,7 +474,8 @@ async def call_narration_llm_streaming(
             elapsed_ms=int((time.monotonic() - t0) * 1000),
         ) from exc
     text = "".join(text_parts)
-    await _beat("complete", bytes_in)
+    await _beat("complete", bytes_in, cause=finish_reason)
+    log.info("narration stream finished reason=%s", finish_reason or "unknown")
     return _note_tier("streamed", text)
 
 

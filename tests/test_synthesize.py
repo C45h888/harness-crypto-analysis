@@ -49,6 +49,20 @@ class CollapseSchemaTests(unittest.TestCase):
         self.assertEqual(len(reasons), 4)
 
 
+def test_correction_shows_the_frozen_proposition_not_only_the_miss():
+    import json
+
+    from market_service.nooa_harness.engine.kb import compose_correction_prompt
+
+    frozen = {"hypothesis": {"H0": "No association over 5 s", "H1": "Positive association over 5 s"}}
+    prompt = compose_correction_prompt(task=None, misses=["hypothesis.H0 must preserve the validated proposition"],
+                                       authored={"hypothesis": {"H0": "No long-run association"}},
+                                       validated_fields=frozen)
+    authority = prompt.split("VALIDATED FIELDS", 1)[1].splitlines()[1]
+    assert json.loads(authority) == frozen
+    assert prompt.index(authority) < prompt.index("YOUR AUTHORED OUTPUT")
+
+
 class SynthesisWalkTests(unittest.IsolatedAsyncioTestCase):
     async def test_collapse_and_derive_settle_without_synthesis_note(self):
         engine, _s, _p, _m = _engine(llm_responses=[
@@ -70,6 +84,12 @@ class SynthesisWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("synthesis_note", ds)
         by_cap = {e.get("capability") for e in artifact.run_record["capability_log"]}
         self.assertNotIn("engine.synthesis.failed", by_cap)
+        from market_service.nooa_harness.engine.kb import AUTHORING_SYSTEM_PROMPT
+
+        derive = next(call["messages"] for call in engine.llm.calls
+                      if call["messages"][-1]["content"].startswith("OUTPUT COMPOSITION PASS"))
+        self.assertEqual(derive[0]["content"], AUTHORING_SYSTEM_PROMPT)
+        self.assertNotEqual(engine.llm.calls[0]["messages"][0]["content"], AUTHORING_SYSTEM_PROMPT)
         # Both synthesis passes spent output budget.
         traversal = ds.get("loop_traversal") or {}
         self.assertGreaterEqual(
@@ -128,8 +148,10 @@ class ToolPolicySingleOwnerTests(unittest.TestCase):
         from market_service.nooa_harness.engine.core.synthesize import (
             compose_collapse_prompt,
         )
-        # Table shape: collapse opens the memory window, everything else shut.
-        self.assertEqual(TURN_TOOL_POLICY["collapse"], ("memory.",))
+        # Table shape: exact recall is the only OUTPUT tool.
+        self.assertEqual(TURN_TOOL_POLICY["collapse"], ("memory.recall",))
+        self.assertIn("memory.recall", tool_policy_sentence("collapse"))
+        self.assertNotIn("memory.*", tool_policy_sentence("collapse"))
         for turn in ("derive", "composition", "finalize", "answer"):
             self.assertEqual(TURN_TOOL_POLICY[turn], ())
         # kb-owned prompts quote the owner verbatim.
@@ -164,17 +186,6 @@ class ToolPolicySingleOwnerTests(unittest.TestCase):
             tool_policy_sentence("answer"),
             kb.compose_answer_prompt(material=material),
         )
-
-    def test_enforcement_matches_the_table(self):
-        # synthesize drops non-memory calls on collapse and all calls on
-        # derive — the behavior the sentences promise.
-        import inspect
-        from market_service.nooa_harness.engine.core import synthesize
-        from market_service.nooa_harness.engine.config import TURN_TOOL_POLICY
-        src = inspect.getsource(synthesize)
-        self.assertIn('startswith("memory.")', src)
-        self.assertIn("tool_calls", src)
-        self.assertEqual(TURN_TOOL_POLICY["derive"], ())
 
 
 if __name__ == "__main__":

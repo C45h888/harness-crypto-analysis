@@ -101,8 +101,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _prov["GIT_SHA"], _prov["GIT_DIRTY"], _prov["BUILD_UTC"])
     _load_repo_env()
     args = list(sys.argv[1:] if argv is None else argv)
-    _oo.main(args=args, prog_name="nooa", standalone_mode=False)
-    return 0
+    # Non-standalone Click returns explicit Exit codes instead of raising them.
+    result = _oo.main(args=args, prog_name="nooa", standalone_mode=False)
+    return result if isinstance(result, int) else 0
 
 
 __all__ = ["main", "make_cli", "_load_repo_env", "_repo_root"]

@@ -259,6 +259,34 @@ def test_validation_passes_for_bound_evaluation():
     assert check_scenario_equality(_judged(), _state(controller), _ctx(contract)) == []
 
 
+def test_validation_blocks_unevaluable_after_decisive_evaluation():
+    contract = _contract()
+    controller = _evaluated(_controller(contract), exceedance="0")
+    missing = check_scenario_equality(
+        _judged(verdict="unevaluable"), _state(controller), _ctx(contract))
+    assert any("scenario verdict must be 'not_reachable'" in miss for miss in missing)
+
+
+def test_evaluated_scenario_preserves_inconclusive_data_gate_verdict():
+    contract = _contract()
+    controller = _evaluated(_controller(contract))
+    state = _state(controller)
+    state.deterministic_state["gate"]["status"] = "provisional"
+    misses = check_scenario_equality(_judged(verdict="reachable"), state, _ctx(contract))
+    assert any("scenario verdict must be 'inconclusive'" in miss for miss in misses)
+    assert not check_scenario_equality(_judged(verdict="inconclusive"), state, _ctx(contract))
+
+
+def test_scenario_cannot_invent_a_numeric_echo_while_keeping_verdict():
+    contract = _contract()
+    controller = _evaluated(_controller(contract))
+    judged = _judged()
+    judged["scenario"].update(exceedance="0.4", n_windows_usable=1000)
+    missing = check_scenario_equality(judged, _state(controller), _ctx(contract))
+    assert any("scenario.exceedance must echo" in miss for miss in missing)
+    assert any("scenario.n_windows_usable must echo" in miss for miss in missing)
+
+
 def test_validation_passes_numeric_equivalent_formatting():
     contract = _contract()
     controller = _evaluated(_controller(contract), target="104.8")

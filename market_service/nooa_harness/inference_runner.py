@@ -190,6 +190,13 @@ async def run_inference_once(
                 "analyse; no cycle was run"
             ),
         }
+    if envelope is None and not force:
+        return {
+            "status": "no_wake",
+            "symbol": resolved_symbol,
+            "venue": resolved_venue,
+            "decision": {"source": "none", "reason": "no envelope and not forced"},
+        }
     engine = await _build_engine(
         settings, symbol=resolved_symbol, venue=resolved_venue,
     )
@@ -199,15 +206,8 @@ async def run_inference_once(
                 "decision": "fire", "source": "direct",
                 "consumed_wake_ids": [envelope.wake_id],
             }
-        elif force:
-            wake, wake_meta = await engine.acquire_manual_wake(task=task)
         else:
-            return {
-                "status": "no_wake",
-                "symbol": resolved_symbol,
-                "venue": resolved_venue,
-                "decision": {"source": "none", "reason": "no envelope and not forced"},
-            }
+            wake, wake_meta = await engine.acquire_manual_wake(task=task)
         artifact, cycle_meta = await engine.narrate_cycle(
             wake, wake_meta, task=task, scenario=scenario)
         return {

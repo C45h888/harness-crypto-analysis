@@ -611,6 +611,11 @@ class CycleController:
                 return outcome.refusal_reason
         return None
 
+    def recorded_tool_refusals(self) -> dict[str, str | None]:
+        """Refusals from the latest classified execution of each tool."""
+        latest = {row.canonical: row for row in self.outcomes if row.result == "ok"}
+        return {name: row.refusal_reason for name, row in latest.items() if row.refused}
+
     def forward_scenario_refusal_reason(self) -> str | None:
         """The forward-scenario refusal reason when REFUSED, else None."""
         return self.tool_refusal_reason(FORWARD_SCENARIO_TOOL)

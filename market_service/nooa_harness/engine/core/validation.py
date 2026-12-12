@@ -15,13 +15,15 @@ backward-compatible imports.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import logging
 import re
 from typing import Any, Mapping
 
 from . import context
 from ..llm import narration_failure_kind
-from ..schemas import coerce_turn, extract_json_object
+from ..schemas import coerce_turn, extract_narration_turn
 from ..controller import next_uncovered_phase
 from ..config import (
     SUMMARY_MIN_CHARS,
@@ -51,7 +53,7 @@ from .. import gates
 from ..ledger import LedgerKind, record_entry, record_finding, render_ledger
 from ..loop_states import LoopStep, NestedLoop, SubLoop
 from ..principles import evaluate_principles as _evaluate_principles
-from .chain import chain_completion
+from .chain import DISCIPLINE_TOOL, POSITION_ORDER, chain_completion
 
 log = logging.getLogger(__name__)
 
@@ -82,9 +84,9 @@ def _record_verdict_chosen(
         # A salvaged gate judges a REDUCED evidence view; record that same
         # view so the ledger never claims a settlement the gate did not
         # actually approve.
-        if judged is None:
-            judged = merge_interpretation(st.turn_log)
-        probs = judged.get("hypothesis_probabilities")
+        # Failed candidates are not adjudicated conclusions. In particular,
+        # their unaccepted probability vector must not enter later recall.
+        probs = (judged or {}).get("hypothesis_probabilities")
         _dir = getattr(st, "task_directive", None)
         frame = _bhf_vc(
             ctx.task,
@@ -118,6 +120,23 @@ def _record_verdict_chosen(
         st.ledger_stage_ids.append(f"verdict-chosen#{entry.seq}")
     except Exception:
         log.exception("verdict-chosen record failed; continuing")
+
+def _candidate_for_validation(turns: list[dict[str, Any]]) -> dict[str, Any]:
+    """A complete P6 is a replacement artifact, not one more draft fragment.
+
+    Keep the staged merge when there is no complete final or the latest
+    reply only asks for tools. Don't carry a superseded draft's incorrect
+    facts into a complete rewrite and make them impossible to retract.
+    """
+    for index in range(len(turns) - 1, -1, -1):
+        turn = turns[index]
+        if (turn.get("phase") == "P6" and not turn.get("tool_calls")
+                and isinstance(turn.get("evidence"), list) and len(turn["evidence"]) >= 2
+                and isinstance(turn.get("hypothesis"), dict)
+                and isinstance(turn.get("hypothesis_probabilities"), dict)):
+            return merge_interpretation(turns[index:])
+    return merge_interpretation(turns)
+
 
 async def run_validation(
     engine: Any, ctx: Any, st: CycleRuntimeState,
@@ -171,64 +190,58 @@ async def run_validation(
     except Exception:
         log.exception("adjudication recall failed; weighing without ledger")
         st.adjudication_ledger_block = ""
-    # Judge the MERGED interpretation across the cycle's turns: the staged
-    # loop legitimately ends on bare declaration turns (the contract allows
-    # null interpretation fields while tools are pending), and content the
-    # model produced earlier in THIS cycle must not be zeroed out because the
-    # last turn only declared a phase.
-    judged = merge_interpretation(st.turn_log)
+    judged = _candidate_for_validation(st.turn_log)
     _validation_findings: list[str] = []
     _segment = getattr(ctx, "task_id", None)
+    # Scenario equality and task conformance are content requirements, not
+    # just text for a repair prompt. Judge and record one content verdict.
+    extra_misses = check_scenario_equality(judged, st, ctx)
+    if (st.task_plan is not None
+            and (st.task_plan.get("targets") or st.task_plan.get("invalidations"))
+            and not has_directive_verdict(judged)):
+        extra_misses.append(
+            "task directive verdict not cited — cite the deterministic "
+            "directive/scenario paths (deterministic_state.task_directive "
+            "or forward_scenario/calc.forward.scenario) with the band "
+            "verdict or its refusal before finalizing"
+        )
     _content_verdict = gates.evaluate(gates.GateKind.CONTENT, {
         "judged": judged,
         "coverage": st.controller.phase_coverage,
         "scenario": ctx.scenario,
         "scenario_status": st.controller.scenario_state(),
         "scenario_refusal_reason": st.controller.scenario_refusal_reason(),
+        "recorded_refusals": frozenset(st.controller.recorded_tool_refusals()),
         "accumulated": st.accumulated_tool_results,
         "findings": _validation_findings,
+        "extra_misses": extra_misses,
     })
     gates.record_verdict(_content_verdict, st, segment=_segment)
-    passed = _content_verdict.passed
-    missing = list(_content_verdict.facts_dict().get("missing") or ())
+    missing = list(_content_verdict.facts_dict().get("missing") or _content_verdict.reasons)
     # F9 relaxed: presentational notes ride the artifact as findings (same
     # pattern as principle_findings) — they inform, they never block.
     for _finding in _validation_findings:
         record_finding(st.deterministic_state, "validation", str(_finding),
                        segment=_segment)
-    # Scenario equality (validation-owned): the agent's reachability verdict
-    # obeys the deterministic derivation; output keeps the block verbatim.
-    missing = list(missing) + check_scenario_equality(judged, st, ctx)
-    # Steady-track gate (core-owned): required-but-never-attempted chain
-    # links join missing[] and ride the existing repair path. Refused links
-    # are findings — they never block, and the controller already
-    # suppresses their re-dispatch structurally.
+    # Missing individual links in an earlier loop are advisory, never a call
+    # for closed-home work. The hard reasoning floor is a separate invariant.
     st_chain = chain_completion(st.controller, task=ctx.task, scenario=ctx.scenario)
     freeze_chain(st, ctx.task, ctx.scenario)
-    missing = list(missing)
-    chain_gaps: list[str] = []
-    for tool in st_chain["missing"]:
-        if tool == "calc.discipline.audit":
-            # The audit is validation-homed: the repair turn can pull it.
-            missing.append(
-                "statistical chain: calc.discipline.audit never attempted — "
-                "call it now (validation home) before finalizing"
-            )
-        else:
-            # Every other chain link lives in an earlier loop and cannot be
-            # pulled from validation: record it as a GAP (findings preserved,
-            # artifact carries it) instead of a blocking miss. Demanding an
-            # uncallable tool from the repair turn guaranteed a
-            # validation_failed terminal for cycles that were otherwise
-            # complete — the track gap rides the artifact, it does not kill
-            # the cycle.
-            chain_gaps.append(
-                f"statistical chain gap: {tool} never attempted in its loop — "
-                "recorded unwalked; cited as a limitation, not a failure"
-            )
-    for _gap in chain_gaps:
-        record_finding(st.deterministic_state, "chain_gap", str(_gap),
-                       segment=_segment)
+    chain_missing: list[str] = []
+    chain_gaps = [tool for tool in st_chain["missing"] if tool != DISCIPLINE_TOOL]
+    if DISCIPLINE_TOOL in st_chain["missing"]:
+        chain_missing.append(DISCIPLINE_TOOL)
+        missing.append(
+            f"statistical chain: {DISCIPLINE_TOOL} never attempted — "
+            "call it now (validation home) before finalizing"
+        )
+    for tool in chain_gaps:
+        record_finding(
+            st.deterministic_state, "chain_gap",
+            f"statistical chain gap: {tool} never attempted in its loop — "
+            "recorded as a limitation; do not re-open its loop here",
+            segment=_segment,
+        )
     # Principles at the gate: advisory findings land beside the verdict —
     # they inform the artifact, they never join missing[] (guards, not gates).
     for _finding in _evaluate_principles(
@@ -238,43 +251,49 @@ async def run_validation(
         record_finding(
             st.deterministic_state, "principle", str(_finding.detail),
             detail={"principle": _finding.principle}, segment=_segment)
-    # Task-conformance (core-owned): a target-bearing directive must surface
-    # its verdict — the band membership / scenario citation or its refusal —
-    # before the gate passes. This closes the prompt→answer loop: the final
-    # must answer the question the directive parsed, not merely cite tools.
-    if (st.task_plan is not None
-            and (st.task_plan.get("targets") or st.task_plan.get("invalidations"))
-            and not has_directive_verdict(judged)):
-        missing.append(
-            "task directive verdict not cited — cite the deterministic "
-            "directive/scenario paths (deterministic_state.task_directive "
-            "or forward_scenario/calc.forward.scenario) with the band "
-            "verdict or its refusal before finalizing"
-        )
-    # Halted track (core-owned): a refused required link stopped reasoning
-    # for the FSM retry decision. The halt never clears itself here — the
-    # missing entry below forces the validation_failed terminal with the
-    # halt preserved on the artifact; only an FSM retry grant resumes it.
     halt = st.chain_halt
-    halted = isinstance(halt, dict) and bool(halt.get("tool"))
-    if halted:
+    if halt:
         missing.append(
             f"statistical chain halted at {halt.get('position')} on "
-            f"{halt.get('tool')} ({halt.get('reason')}) — FSM retry "
-            "decision required before the track can resume; do not re-call "
-            "the halted tool"
+            f"{halt.get('tool')} ({halt.get('reason')}) — do not re-call "
+            "the halted tool from validation"
         )
-    # The chain merge above only matters if it can actually hold the gate:
-    # an unwalked track or an undecided halt fails validation even when the
-    # phase checks pass (refused links stay findings — only never-attempted
-    # links and halts block here).
+    elif st.reason_position < len(POSITION_ORDER):
+        issue = f"reasoning track incomplete at {POSITION_ORDER[st.reason_position]}"
+        chain_missing.append(issue)
+        missing.append(f"{issue} — reasoning closed before the hard track completed")
     _chain_verdict = gates.evaluate(gates.GateKind.CHAIN, {
-        "missing": list(st_chain["missing"]),
-        "gaps": list(st.deterministic_state.get("chain_gaps") or ()),
-        "halted": halt if halted else None,
+        "missing": chain_missing,
+        "gaps": chain_gaps,
+        "halted": halt,
     })
     gates.record_verdict(_chain_verdict, st, segment=_segment)
-    passed = passed and not st_chain["missing"] and not halted
+    passed = _content_verdict.passed and _chain_verdict.passed
+    if halt or st.reason_position < len(POSITION_ORDER):
+        # Neither validation recovery nor tool-free prose can reopen ANALYSIS.
+        _record_verdict_chosen(st, ctx, outcome="validation_failed")
+        return await run_validation_terminal(engine, ctx, st, list(missing))
+    if (DISCIPLINE_TOOL in chain_missing and st.validation_retries_used >= 1
+            and not getattr(st, "_audit_recovery_sent", False)
+            and st.controller.observation is not None
+            and st.controller.observation.sub_loop == SubLoop.RECOVERY):
+        # The completed track needs this read, not another prose request. The
+        # audit owns its no-go/unknown-cost assessment; never supply model costs.
+        st._audit_recovery_sent = True
+        previous = st.parsed_current
+        st.parsed_current = {"tool_calls": [{"name": DISCIPLINE_TOOL, "args": {}}]}
+        st.dispatched_in_pass = 0
+        st.capability_log.append({
+            "capability": "engine.track.required_dispatch", "result": "ok",
+            "scope": {"symbol": engine.symbol, "venue": engine.venue},
+            "detail": {"origin": "engine_recovery", "position": "validation/recovery",
+                       "tool": DISCIPLINE_TOOL, "args": {}},
+        })
+        try:
+            await engine._dispatch_turn(ctx, st)
+        finally:
+            st.parsed_current = previous
+        return await run_validation(engine, ctx, st)
     # FORCED FINAL — the missing link (config budget comment promised
     # "narrate#1 + tool follow-ups + repairs + forced-final" but no such turn
     # existed). Live probe 2026-09-28: 12 in-loop turns returned tool_calls
@@ -313,6 +332,7 @@ async def run_validation(
             scenario=ctx.scenario,
             scenario_status=st.controller.scenario_state(),
             scenario_refusal_reason=st.controller.scenario_refusal_reason(),
+            recorded_refusals=frozenset(st.controller.recorded_tool_refusals()),
             accumulated=st.accumulated_tool_results,
             task_plan=st.task_plan,
         )
@@ -349,7 +369,9 @@ async def run_validation(
             outcome="settled_salvaged" if salvaged else "settled",
             judged=judged)
         ctx.controller = st.controller
-        ctx.reasoned = st.to_reasoned()
+        # Publish the candidate the gate actually accepted (including salvage),
+        # not the last raw model turn, which may be just a tool declaration.
+        ctx.reasoned = replace(st.to_reasoned(), parsed_final=judged)
         return None
     if st.validation_retries_used >= VALIDATION_RETRY_PASSES:
         _record_verdict_chosen(st, ctx, outcome="validation_failed")
@@ -401,7 +423,8 @@ async def run_validation(
         pass_budget=LOOP_PASS_BUDGET["validation"],
         dispatches_left=MAX_DISPATCHES_PER_PASS,
         missing=list(missing),
-        accumulated=st.accumulated_tool_results,
+        accumulated={k: v for k, v in st.accumulated_tool_results.items()
+                     if not k.startswith("memory.")},
         task_reminder=st.task_reminder if ctx.task else "",
         scenario_reminder=st.scenario_reminder if ctx.scenario else "",
         scenario_steer=scenario_steer,
@@ -412,8 +435,15 @@ async def run_validation(
         scenario_contract_block=render_status_block(
             getattr(ctx, "scenario_contract", None), st.controller),
     )
+    authoring = DISCIPLINE_TOOL not in chain_missing
+    if authoring:
+        repair_prompt = kb.compose_forced_final_prompt(
+            task=ctx.task, scenario=ctx.scenario, missing=list(missing), closing=False,
+            evidence_digest=final_evidence_digest(st), adjudication_block=_adj_block,
+            scenario_contract_block=render_status_block(st.scenario_contract, st.controller),
+        )
     try:
-        raw_repair = await engine._call_llm(repair_prompt)
+        raw_repair = await engine._call_llm(repair_prompt, authoring=authoring)
         context.record_tier(st)
     except Exception as exc:
         log.exception("repair turn failed; dispatching to the failure node")
@@ -425,19 +455,21 @@ async def run_validation(
         # Bounded RETRY: substrate dispatches the narration worker, which
         # re-attempts the repair call (worker owns the transport).
         raw_repair = await context.recover_narration_call(
-            engine, ctx, st, repair_prompt,
+            engine, ctx, st, repair_prompt, authoring=authoring,
         )
         if raw_repair is None:
             return await run_runtime_failure(engine, ctx, st)
         context.record_tier(st)
     st.llm_calls += 1
     st.passes_per_loop["validation"] = st.passes_per_loop.get("validation", 0) + 1
-    parsed_repair = coerce_turn(extract_json_object(raw_repair))
+    candidate, extraction = extract_narration_turn(raw_repair)
+    parsed_repair = coerce_turn(candidate)
     if parsed_repair is None:
-        log.warning("repair parse failed, ending validation")
-        st.failure_kind = "parse_failed"
-        st.failure_detail = "no JSON object in repair narration"
-        return await run_runtime_failure(engine, ctx, st)
+        log.warning("repair produced no unambiguous narration turn (%s)", extraction)
+        return await run_validation(engine, ctx, st)
+    if authoring:
+        # No additional tools on a turn repairing only the interpretation.
+        parsed_repair["tool_calls"] = []
     st.parsed_current = parsed_repair
     st.turn_log.append(parsed_repair)
     st.controller = _mark_declared(st.controller, parsed_repair)
@@ -453,6 +485,40 @@ async def run_validation(
             log.warning("repair follow-up unavailable; judging repair turn as it stands")
     return await run_validation(engine, ctx, st)
 
+def final_evidence_digest(st: CycleRuntimeState) -> str:
+    """A small list of resolvable current-run fields, not an old prompt dump."""
+    from ..predicates import resolve_basis_path
+
+    accumulated = st.accumulated_tool_results
+    fields = {
+        "calc.ofi.intervals": ("[0].ofi", "ofi"),
+        "calc.depth.average": ("mean_ad", "n_intervals"),
+        "calc.forward.join": ("n_pairs", "exclusion_log.excluded_total"),
+        "calc.forward.fit": ("status", "horizon_ms", "estimates.r2", "estimates.beta", "oos_skill"),
+        "calc.forward.distribution": ("expected_delta", "p_ge_zero", "pi_95_lo", "pi_95_hi"),
+        "calc.forward.forecast": ("validation_state", "forward_target.y_pred",
+                                  "forward_target.probability_status"),
+        "calc.price.delta": ("route_a_direct.delta_ticks", "route_a_direct.delta_quote", "status"),
+        "calc.hypothesis.test": ("status", "p_value", "hypothesis_id"),
+        "calc.discipline.audit": ("verdict",),
+    }
+    proof = []
+    for head, keys in fields.items():
+        for key in keys:
+            path = f"{head} → {key}"
+            _, resolved, value = resolve_basis_path(path, accumulated)
+            if resolved is not None and isinstance(value, (int, float, str, bool)):
+                proof.append({"path": path, "value": value})
+    for tool, reason in st.controller.recorded_tool_refusals().items():
+        if tool in fields or tool.startswith("calc."):
+            proof.append({"path": f"{tool} → refusal", "value": str(reason)[:250]})
+    scenario = {key: accumulated[key] for key in ("calc.scenario.evaluate", "calc.forward.scenario")
+                if key in accumulated}
+    from ..kb import _bounded_prompt_json
+    return _bounded_prompt_json({"citations": proof, "scenario": scenario}, 7_000,
+                                priority=("citations", "scenario"))
+
+
 async def _forced_final_turn(
     engine: Any, ctx: Any, st: CycleRuntimeState, missing: list[str],
 ) -> dict[str, Any] | None:
@@ -466,11 +532,7 @@ async def _forced_final_turn(
     turn (appended to ``st.turn_log``) or ``None`` when nothing usable came
     back — the caller then falls through to the validation-failed terminal.
     """
-    from ..llm import bounded_envelope_view
-
-    digest = bounded_envelope_view(
-        st.accumulated_tool_results, roof=14_000, list_cap=8)
-    last_parsed: dict[str, Any] | None = None
+    digest = final_evidence_digest(st)
     # Adjudication layer rides the last-chance turn too (spec §5).
     _ff_adj = ""
     _ff_dc = ""
@@ -499,27 +561,27 @@ async def _forced_final_turn(
                 getattr(ctx, "scenario_contract", None), st.controller),
         )
         try:
-            raw_final = await engine._call_llm(prompt)
+            raw_final = await engine._call_llm(prompt, authoring=True)
             context.record_tier(st)
         except Exception as exc:
             log.warning("forced final turn (attempt %d) failed: %s", attempt, exc)
-            return last_parsed
+            return None
         st.llm_calls += 1
-        parsed_final = coerce_turn(
-            extract_json_object(raw_final))
+        candidate, extraction = extract_narration_turn(raw_final)
+        parsed_final = coerce_turn(candidate)
         if parsed_final is None:
-            log.warning("forced final turn (attempt %d) unparseable", attempt)
+            log.warning("forced final turn (attempt %d) unparseable (%s)", attempt, extraction)
             continue
-        st.parsed_current = parsed_final
-        st.turn_log.append(parsed_final)
-        st.controller = _mark_declared(st.controller, parsed_final)
-        last_parsed = parsed_final
         if _has_interpretation(parsed_final):
+            parsed_final["tool_calls"] = []  # tool-free finalization; never dispatch
+            st.parsed_current = parsed_final
+            st.turn_log.append(parsed_final)
+            st.controller = _mark_declared(st.controller, parsed_final)
             return parsed_final
         log.warning(
             "forced final turn (attempt %d) returned an empty interpretation; "
             "%s", attempt, "retrying strictly" if attempt == 1 else "judging")
-    return last_parsed
+    return None
 
 def _has_interpretation(parsed: dict[str, Any]) -> bool:
     """Does a parsed turn carry ANY interpretation content? (deterministic)"""
@@ -594,6 +656,7 @@ def salvage_entry_shape_misses(
     scenario: dict[str, Any] | None,
     scenario_status: Any,
     scenario_refusal_reason: str | None,
+    recorded_refusals: frozenset[str] = frozenset(),
     accumulated: dict[str, Any] | None,
     task_plan: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], list[dict[str, Any]]]:
@@ -664,6 +727,7 @@ def salvage_entry_shape_misses(
         reduced, coverage, scenario=scenario,
         scenario_status=scenario_status,
         scenario_refusal_reason=scenario_refusal_reason,
+        recorded_refusals=recorded_refusals,
         accumulated=accumulated, findings=_findings)
     if not passed:
         # Completion broke another citation contract (ΔP, distinct

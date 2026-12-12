@@ -56,6 +56,19 @@ class TestCompleteEvidence:
             [_entry("calc.forward.distribution → p_ge_theta", "0.420")], ACCUM)
         assert kept[0]["value"] == 0.42 and len(corrected) == 1
 
+    def test_plausible_field_name_inside_fabricated_path_does_not_resolve(self):
+        from market_service.nooa_harness.engine.predicates import resolve_basis_path
+
+        assert resolve_basis_path("calc.forward.fit → data.invented.status", ACCUM) == (
+            None, None, None)
+
+    def test_exact_list_index_is_supported(self):
+        from market_service.nooa_harness.engine.predicates import resolve_basis_path
+
+        acc = {"calc.ofi.intervals": {"tool": "calc.ofi.intervals", "data": [{"ofi": "12.5"}]}}
+        assert resolve_basis_path("calc.ofi.intervals → data[0].ofi", acc)[2] == "12.5"
+        assert resolve_basis_path("calc.ofi.intervals → data[2].ofi", acc)[2] is None
+
     def test_valued_unresolvable_is_preserved(self):
         from market_service.nooa_harness.engine.core.synthesize import (
             complete_evidence,

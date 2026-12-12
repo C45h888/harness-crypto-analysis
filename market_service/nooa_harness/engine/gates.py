@@ -539,23 +539,30 @@ def check_scenario_equality(
                         "and why the question changed"
                     ]
             verdict = str(scen.get("verdict") or "")
-            if verdict == "unevaluable":
-                return []  # refused-shape verdict with evaluated tooling is
-                # caught by the structural unevaluable rules, not here
             payload = (outcome.payload if outcome is not None else
                        (st.accumulated_tool_results or {}).get(
                            "calc.scenario.evaluate"))
+            from .predicates import finite_decimals_equal, unwrap_tool_data
+
+            facts = unwrap_tool_data(payload)
+            if isinstance(facts, dict):
+                misses = []
+                for field in ("required_ofi", "exceedance", "n_windows_usable", "r2", "fit_status", "direction"):
+                    expected = facts.get(field)
+                    if expected is None:
+                        continue
+                    cited = scen.get(field)
+                    if cited is None and field in ("r2", "direction"):
+                        continue  # these are optional, but must agree if supplied
+                    matches = (str(cited).strip() == str(expected) if field in ("fit_status", "direction")
+                               else finite_decimals_equal(cited, expected))
+                    if not matches:
+                        misses.append(f"scenario.{field} must echo the evaluated value {expected!r}")
+                if misses:
+                    return misses
             derived, reason = _derive_verdict(payload, st, _det_verdict)
-            want = {"invalidated": "not_reachable",
-                    "validated": "reachable"}.get(derived)
-            if want is None:
-                if verdict not in ("reachable", "not_reachable"):
-                    return [
-                        "scenario verdict must be reachable|not_reachable: the "
-                        f"tool evaluated ({reason}) — unevaluable is forbidden "
-                        "with tool data"
-                    ]
-                return []
+            want = {"invalidated": "not_reachable", "validated": "reachable"}.get(
+                derived, "inconclusive")
             if verdict != want:
                 return [
                     f"scenario verdict must be {want!r}: deterministic "
@@ -597,23 +604,35 @@ def check_scenario_equality(
         return []
 
 
-def has_directive_verdict(parsed: dict[str, Any] | None) -> bool:
-    """Task-conformance read (pure): did the final surface the verdict?
+def directive_evidence(evidence: Any) -> list[dict[str, Any]]:
+    """Select directive/scenario citations by their actual source (pure).
 
-    True when the final's evidence cites the task directive or a scenario
-    verdict path (forward scenario / legacy exceedance) — the deterministic
-    directive/scenario surface the plan bound. Used by the validation gate
-    for target-bearing directives; the repair steer names the citation.
+    This is a path classifier, not a value resolver. A field whose name
+    mentions the directive does not make an unrelated tool a directive source.
     """
-    evidence = (parsed or {}).get("evidence") or []
-    for entry in evidence if isinstance(evidence, list) else []:
-        path = (str((entry or {}).get("path", ""))
-                if isinstance(entry, dict) else str(entry or ""))
-        if ("task_directive" in path or "forward_scenario" in path
-                or "calc.forward.scenario" in path
-                or "calc.scenario.evaluate" in path):
-            return True
-    return False
+    selected = []
+    if not isinstance(evidence, list):
+        return selected
+    for entry in evidence:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        head, _, field = entry["path"].partition("→")
+        head = head.strip()
+        if head in ("calc.forward.scenario", "calc.scenario.evaluate"):
+            selected.append(entry)
+            continue
+        # The deterministic namespace supports both dotted and arrow paths.
+        state_path = field.strip() if head == "deterministic_state" else (
+            head.removeprefix("deterministic_state."))
+        if any(state_path == root or state_path.startswith((f"{root}.", f"{root}["))
+               for root in ("task_directive", "forward_scenario")):
+            selected.append(entry)
+    return selected
+
+
+def has_directive_verdict(parsed: dict[str, Any] | None) -> bool:
+    """Did the final cite a bound directive or scenario evidence source?"""
+    return bool(directive_evidence((parsed or {}).get("evidence")))
 
 
 def validate_final_turn(
@@ -623,6 +642,7 @@ def validate_final_turn(
     *,
     scenario_status: "ScenarioEvalStatus | None" = None,
     scenario_refusal_reason: str | None = None,
+    recorded_refusals: frozenset[str] = frozenset(),
     accumulated: dict[str, Any] | None = None,
     findings: list[str] | None = None,
 ) -> tuple[bool, list[str]]:
@@ -652,7 +672,11 @@ def validate_final_turn(
     """
     from market_service.nooa_harness.inference import _REQUIRED_PHASES
     from market_service.runtime.contracts import normalize_confidence
+    from .controller import ScenarioEvalStatus  # local import: avoids cycle
+    from .predicates import refusal_tool
 
+    if scenario_status is ScenarioEvalStatus.REFUSED:
+        recorded_refusals = recorded_refusals | {"calc.scenario.evaluate"}
     missing: list[str] = []
     for phase in _REQUIRED_PHASES:
         if not coverage.get(phase):
@@ -690,10 +714,11 @@ def validate_final_turn(
             "hyphenated blends coerce conservatively (low-medium → low)"
         )
     roots: set[str] = set()
+    delta_cited = False
+    evidence_paths: list[str] = []
     evidence = parsed.get("evidence")
-    # ONE shape authority, shared with the shipping filter
-    # (output._assemble_authored → predicates.classify_evidence). The gate
-    # judges shape only (no frame); backing is assembly's fact-check.
+    # Shape and category are checked here; exact live values are checked
+    # below and assembled against current data at the output boundary.
     if isinstance(evidence, list):
         for idx, entry in enumerate(evidence):
             if not isinstance(entry, dict):
@@ -720,37 +745,30 @@ def validate_final_turn(
                 )
             path = str(entry.get("path") or "")
             head = path.split("→")[0].strip()
-            # Root identity: the NAMESPACE head (micro.evidence, calc.ofi.intervals, …)
-            # is the root — splitting on "." collapsed every calc.* tool into
-            # the single root "calc", so a perfectly-cited cycle could never
-            # show "≥2 distinct roots". deterministic_state paths collapse to
-            # their namespace (they are not fresh tool results).
-            if head.startswith("deterministic_state"):
+            root = "calc.derived_diagnostic" if head == "calc.price.delta" else head
+            refused = refusal_tool(path)
+            if head.startswith("memory.") or head.split(".")[0] in ("ledger", "digest"):
+                continue  # historical/context carriers are never current tool proof
+            if refused:
+                if head not in recorded_refusals and root not in recorded_refusals:
+                    missing.append(f"evidence[{idx}] cites an unrecorded refusal: {path!r}")
+                    continue
+            elif head.split(".")[0] == "deterministic_state":
                 root = "deterministic_state"
-            else:
-                root = head
             if root:
                 roots.add(root)
+                evidence_paths.append(path)
+                delta_cited = delta_cited or root == "calc.derived_diagnostic"
     if len(roots) < 2 or not (roots - {"deterministic_state"}):
         missing.append(
             "evidence must cite ≥2 distinct roots including ≥1 fresh tool result "
             f"(got roots: {sorted(roots) or 'none'}" + ")"
         )
-    delta_paths = [
-        str(entry.get("path") or "")
-        for entry in (evidence if isinstance(evidence, list) else [])
-        if isinstance(entry, dict)
-    ]
-    if not any(
-        head in ("calc.price.delta", "calc.derived_diagnostic")
-        for path in delta_paths
-        for head in [path.split("→")[0].strip()]
-    ):
+    if not delta_cited:
         missing.append(
             "evidence must cite the derived ΔP via a calc.price.delta → … path"
         )
     if scenario is not None:
-        from .controller import ScenarioEvalStatus  # local import: avoids cycle
         scen = parsed.get("scenario")
         if scenario_status is ScenarioEvalStatus.REFUSED:
             # Controller says the tool refused deterministically. The
@@ -787,10 +805,7 @@ def validate_final_turn(
                         "deterministic cause is rejected"
                     )
             if not any(
-                head == "calc.scenario.evaluate"
-                and "refusal" in path
-                for path in delta_paths
-                for head in [path.split("→")[0].strip()]
+                refusal_tool(path) == "calc.scenario.evaluate" for path in evidence_paths
             ):
                 missing.append(
                     "evidence must cite the refusal as "
@@ -806,9 +821,9 @@ def validate_final_turn(
                 )
             else:
                 if str(scen.get("verdict") or "") not in (
-                        "reachable", "not_reachable", "unevaluable"):
+                        "reachable", "not_reachable", "inconclusive", "unevaluable"):
                     missing.append(
-                        "scenario.verdict required: reachable|not_reachable|unevaluable"
+                        "scenario.verdict required: reachable|not_reachable|inconclusive|unevaluable"
                     )
                 if (scenario_status is ScenarioEvalStatus.NOT_CALLED
                         and str(scen.get("verdict") or "") == "unevaluable"):
@@ -824,7 +839,7 @@ def validate_final_turn(
                     )
                 for field in ("target_price", "horizon", "required_ofi",
                               "exceedance"):
-                    if not str(scen.get(field) or "").strip():
+                    if scen.get(field) is None or not str(scen[field]).strip():
                         missing.append(
                             f"scenario.{field} required: echo the calc.scenario.evaluate "
                             f"→ … value, never compute it yourself"
@@ -834,7 +849,7 @@ def validate_final_turn(
                 # it means "the tape couldn't speak". Both are deterministic
                 # echoes, so the check is structural, never semantic.
                 for field in ("fit_status", "n_windows_usable"):
-                    if not str(scen.get(field) or "").strip():
+                    if scen.get(field) is None or not str(scen[field]).strip():
                         missing.append(
                             f"scenario.{field} required: echo the calc.scenario.evaluate "
                             f"→ … value so the verdict carries its tape context"
@@ -848,7 +863,7 @@ def validate_final_turn(
                     )
             if not any(
                 head == "calc.scenario.evaluate"
-                for path in delta_paths
+                for path in evidence_paths
                 for head in [path.split("→")[0].strip()]
             ):
                 missing.append(
@@ -891,9 +906,11 @@ def validate_final_turn(
             if _fname is None or _truth is None:
                 continue
             if _norm(_val) != _norm(_truth):
+                shown = (f"<{type(_truth).__name__}: cite a scalar or indexed field>"
+                         if isinstance(_truth, (dict, list, tuple)) else repr(_truth)[:180])
                 missing.append(
-                    f"evidence value mismatch on {_path!r}: cited {_val!r} "
-                    f"!= {_head} field {_fname!r} payload {_truth!r} — cite the exact "
+                    f"evidence value mismatch on {_path!r}: cited {repr(_val)[:180]} "
+                    f"!= {_head} field {_fname!r} payload {shown} — cite the exact "
                     "tool+field you read (comparator.* is the univariate baseline, "
                     "top-level is the multivariate fit; never swap them)"
                 )
@@ -977,6 +994,12 @@ def validate_final_turn(
                         "the accumulated tool field the weighing stands on"
                     )
                     continue
+                _pnum = _num(_entry.get("p"))
+                if _entry.get("p") is not None and (_pnum is None or not 0 <= _pnum <= 1):
+                    missing.append(
+                        f"hypothesis_probabilities.{_hk}.p must be finite in [0, 1] or null"
+                    )
+                    _pnum = None
                 _bval = _entry.get("basis_value")
                 _fk, _ft = _basis_truth(_bpath)
                 if _fk is None:
@@ -990,11 +1013,6 @@ def validate_final_turn(
                     missing.append(
                         f"hypothesis_probabilities.{_hk}.basis_value mismatch: "
                         f"cited {_bval!r} != {_fk!r} payload {_ft!r}"
-                    )
-                _pnum = _num(_entry.get("p"))
-                if _entry.get("p") is not None and _pnum is None:
-                    missing.append(
-                        f"hypothesis_probabilities.{_hk}.p must be numeric or null"
                     )
                 _score[_hk] = (_RANK[_penum], _pnum if _pnum is not None else 0.5)
             _ps = [_probs.get(_hk, {}).get("p") if isinstance(_probs.get(_hk), dict) else None
@@ -1052,7 +1070,7 @@ def validate_final_turn(
                     _ev_paths = [str((_e or {}).get("path") or "")
                                  for _e in (parsed.get("evidence") or [])
                                  if isinstance(_e, dict)]
-                    if not any("refusal" in _p for _p in _ev_paths):
+                    if not any(refusal_tool(_p) in recorded_refusals for _p in _ev_paths):
                         missing.append(
                             f"hypothesis_probabilities.chosen must be the argmax "
                             f"({_best[0]} outranks {_chosen}) unless a cited "
@@ -1187,6 +1205,7 @@ class _ContentWorker(GateWorker):
             scenario=snapshot.get("scenario"),
             scenario_status=snapshot.get("scenario_status"),
             scenario_refusal_reason=snapshot.get("scenario_refusal_reason"),
+            recorded_refusals=snapshot.get("recorded_refusals", frozenset()),
             accumulated=snapshot.get("accumulated"),
             findings=snapshot.get("findings"),
         )

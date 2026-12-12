@@ -194,6 +194,19 @@ class AuthoredGateTierTests(unittest.TestCase):
             with_delta, _frame(delta_required=True))
         self.assertFalse(any("ΔP" in m for m in hard2))
 
+    def test_unrelated_tool_field_cannot_count_as_the_directive_answer(self):
+        from market_service.nooa_harness.engine.gates import has_directive_verdict
+
+        authored = _authored(evidence=[
+            {"path": "calc.ofi.intervals → data.task_directive", "value": "12.5",
+             "interpretation": "OFI says nothing about the target."},
+            {"path": "calc.price.delta → route_a_direct.delta_ticks",
+             "value": "0.00", "interpretation": "Derived move."},
+        ])
+        self.assertFalse(has_directive_verdict(authored))
+        hard, _, _ = check_authored_output(authored, _frame(delta_required=True))
+        self.assertTrue(any("task directive verdict not cited" in miss for miss in hard))
+
     def test_refused_scenario_demands_unevaluable(self):
         hard, _, _ = check_authored_output(
             _authored(scenario={"verdict": "reachable", "rationale": "x" * 90}),
@@ -297,11 +310,46 @@ class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fv.get("passed"), fv)
         self.assertTrue(fv.get("correction_used"))
         self.assertEqual(artifact.interpretation.get("summary"), _STAGED_SUMMARY)
-        # The corrected citations are frame-backed and kept.
-        self.assertGreaterEqual(
-            len(artifact.interpretation.get("evidence") or []), 2)
+        # The fake tape has multiple OFI intervals. A citation with no index
+        # must not be carried as a numeric reading; the exact beta remains.
+        self.assertTrue(any("price_impact_fit.beta" in row["path"]
+                            for row in artifact.interpretation["evidence"]))
+        self.assertNotIn("calc.ofi.intervals → ofi", [row["path"]
+                                                      for row in artifact.interpretation["evidence"]])
         conf = artifact.run_record["deterministic_state"].get("conformance") or {}
         self.assertTrue(conf.get("correction_used"))
+
+    async def test_target_directive_citation_survives_output_correction(self):
+        derive = json.loads(_staged_narration("P6", final=True))
+        # The fixture's early ΔP request precedes a usable fit. Earn it in
+        # the proof pass below and cite its real output, not a second miss.
+        derive["evidence"][-1].update(
+            path="calc.derived_diagnostic → route_a_direct.delta_ticks", value="0.00",
+        )
+        directive = {
+            "path": "deterministic_state.task_directive.kind",
+            "value": "price_target",
+            "interpretation": "The task binds a price target, not a directional forecast.",
+        }
+        validated = json.dumps({**derive, "evidence": [*derive["evidence"], directive]})
+        engine, *_ = _engine(llm_responses=[
+            # Ask for evidence without a premature ΔP echo under its alias.
+            *_evidence_prefix()[:-1], _staged_narration("P5"),
+            _track_tools(*_TRACK_ASSEMBLE), _track_tools(*_TRACK_INTERPRET),
+            _track_tools(*_TRACK_FORECAST, "calc.derived_diagnostic"),
+            _track_tools(*_TRACK_HYPOTHESIZE, "calc.forward.scenario"),
+            validated, _track_tools(*_TRACK_DISCIPLINE), validated,
+            _collapse_turn(), json.dumps(derive),  # DERIVE drops only the directive
+            validated,  # bounded correction restores the agent-written evidence
+            json.dumps({"summary": derive["summary"]}),
+        ])
+        artifact, meta = await engine.narrate_cycle(
+            _wake(), {"decision": "fire"}, task="Can the price hit target 101.50 in 5s?",
+        )
+        self.assertTrue(meta["final_validation"]["passed"], meta["final_validation"])
+        self.assertTrue(meta["final_validation"]["correction_used"])
+        self.assertEqual(artifact.answer["gate_data"]["directive"]["answer"], [directive])
+        self.assertEqual(artifact.answer["conformance"]["terminal"], "settled")
 
 
 _ANSWER_TURN = json.dumps({
@@ -336,7 +384,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
                       artifact.interpretation.get("summary"))
         self.assertIn("single-venue read",
                       artifact.interpretation.get("limitations"))
-        self.assertEqual(artifact.interpretation.get("confidence"), "high")
+        self.assertEqual(artifact.interpretation.get("confidence"), "medium")  # rewrite cannot raise it
         # … gate data frozen as founded (choice never re-decided, tool
         # calls from the turn dropped, numbers untouched).
         probs = artifact.interpretation.get("hypothesis_probabilities") or {}
@@ -374,6 +422,92 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fv.get("answer_turn"), "verbalized")
         conf = artifact.run_record["deterministic_state"].get("conformance") or {}
         self.assertIsNone(conf.get("answer_fallback"))
+
+    async def test_answer_turn_cannot_replace_valid_summary_with_stub(self):
+        artifact, meta = await self._walk(json.dumps({"summary": "stub"}))
+        self.assertEqual(artifact.interpretation["summary"], _STAGED_SUMMARY)
+        self.assertIn("summary", meta["final_validation"]["answer_turn"])
+        self.assertEqual(artifact.answer["conformance"]["terminal"], "flagged")
+
+    async def test_malformed_derive_is_flagged_without_crashing_placement(self):
+        derived = json.loads(_staged_narration("P6", final=True))
+        derived.update(
+            confidence={"wrong": "shape"},
+            hypothesis_probabilities={"H0": [], "chosen": "H0"},
+            evidence=[{"path": "calc.depth.average → refusal", "value": 1}],
+        )
+        engine, _s, postgres, _m = _engine(llm_responses=[
+            *_evidence_prefix(), *_walk_tail(), _collapse_turn(), json.dumps(derived),
+            "no correction JSON",
+        ])
+        artifact, meta = await engine.narrate_cycle(
+            _wake(), {"decision": "fire"}, task="malformed authored output")
+        self.assertEqual(artifact.interpretation["summary"], _STAGED_SUMMARY)
+        self.assertIsNone(artifact.interpretation["confidence"])
+        self.assertEqual(artifact.interpretation["hypothesis_probabilities"]["chosen"], "H0")
+        self.assertEqual(artifact.interpretation["evidence"], [])
+        self.assertFalse(meta["final_validation"]["passed"])
+        self.assertTrue(meta["delivery"]["delivered"])
+        self.assertEqual(len(postgres.inserted), 1)
+
+    async def test_no_authored_answer_is_not_counted_as_delivered(self):
+        engine, _s, _p, _m = _engine(llm_responses=[
+            *_evidence_prefix(), *_walk_tail(), _collapse_turn(), "no derive JSON",
+        ])
+        engine.answer_sink = lambda _: self.fail("unexpected answer delivery")
+        artifact, meta = await engine.narrate_cycle(
+            _wake(), {"decision": "fire"}, task="synthesis degrade")
+        self.assertEqual(meta["terminal"], "settled")  # existing degrade policy
+        self.assertIsNone(artifact.answer)
+        self.assertIsNone(meta["answer"])
+        self.assertFalse(meta["delivery"]["delivered"])
+        self.assertEqual(meta["delivery"]["status"], "no_answer")
+        self.assertFalse(meta["final_validation"]["delivered"])
+
+    async def test_derive_cannot_silently_change_frozen_probability(self):
+        derived = json.loads(_staged_narration("P6", final=True))
+        derived["hypothesis_probabilities"]["H0"]["p"] = "0.01"
+        derived["hypothesis"]["H0"] = "SOL is definitely reaching the next target"
+        engine, _s, _p, _m = _engine(llm_responses=[
+            *_evidence_prefix(), *_walk_tail(), _collapse_turn(), json.dumps(derived),
+            json.dumps(derived), _ANSWER_TURN,
+        ])
+        artifact, meta = await engine.narrate_cycle(
+            _wake(), {"decision": "fire"}, task="changed authored adjudication")
+        self.assertFalse(meta["final_validation"]["passed"])
+        self.assertTrue(any("H0.p" in item for item in meta["final_validation"]["conflicts"]))
+        self.assertIsNone(artifact.interpretation["hypothesis_probabilities"]["H0"]["p"])
+        self.assertIsNone(artifact.answer["gate_data"]["adjudication"]["H0"]["p"])
+        self.assertNotEqual(artifact.hypothesis["H0"], derived["hypothesis"]["H0"])
+        self.assertTrue(any("hypothesis.H0" in item for item in meta["final_validation"]["conflicts"]))
+        self.assertEqual(artifact.answer["conformance"]["terminal"], "flagged")
+
+    async def test_structured_probe_is_not_applied_to_distinct_output_turns(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from market_service.nooa_harness.engine import llm
+
+        turns = iter([*_evidence_prefix(), *_walk_tail(), _collapse_turn(),
+                      _staged_narration("P6", final=True), _ANSWER_TURN])
+        requested_schemas = []
+
+        async def acall(*, messages, max_tokens, output_model=None):
+            requested_schemas.append(output_model)
+            payload = next(turns)
+            content = output_model.model_validate_json(payload) if output_model else payload
+            return SimpleNamespace(content=content)
+
+        engine, _s, _p, _m = _engine(llm_responses=[])
+        engine.llm = SimpleNamespace(acall=acall)
+        with patch.dict("os.environ", {"NOOA_STRUCTURED_OUTPUT": "1", "NOOA_STREAMING": "0"}), \
+                patch.object(llm, "_STRUCTURED_OK", None):
+            artifact, meta = await engine.narrate_cycle(
+                _wake(), {"decision": "fire"}, task="output schema transport")
+        self.assertIn(llm.NarrationTurn, requested_schemas[:-3])
+        self.assertEqual(requested_schemas[-3:], [None, None, None])
+        self.assertEqual(meta["final_validation"]["answer_turn"], "verbalized")
+        self.assertNotIn("synthesis_note", artifact.run_record["deterministic_state"])
 
     async def test_judged_fields_persist_through_interpretation(self):
         staged = json.loads(_staged_narration("P6", final=True))

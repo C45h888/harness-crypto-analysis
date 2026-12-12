@@ -75,7 +75,9 @@ def _run_cycle(turns):
     engine, store, postgres, memory = _engine(llm_responses=list(turns))
     prompts: list[str] = []
 
-    async def llm(prompt):
+    async def llm(prompt, *, authoring=False):
+        if "STRUCTURAL DIRECTIVE (engine-issued" in prompt:
+            assert not authoring  # Scenario dispatch still has the tool context.
         prompts.append(prompt)
         return turns.pop(0) if turns else _staged_narration("P6", final=True)
 

@@ -137,7 +137,7 @@ async def capture(case, stage_trace=None):
         return result, {"capability": name, "scope": {}, "result": "ok"}
 
     responses = iter(turns)
-    async def llm(prompt):
+    async def llm(prompt, *, allow_structured=True, authoring=False):
         effects.append(["llm", prompt])
         try:
             return next(responses)
