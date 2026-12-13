@@ -19,9 +19,257 @@ Two seams live here:
 """
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
-from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
+from market_service.microstructure.contracts import OrderBookEvent
+
+# The registered fit windows are at most an hour; the legacy empirical
+# scenario also needs multiple rolling samples at its longest horizon (4h).
+_CYCLE_LOOKBACK_MS = 6 * 60 * 60_000
+_CYCLE_EVENT_LIMIT = 250_000
+_REDIS_EVENT_LIMIT = 100_000
+_STATUS_TRANSITION_LIMIT = 10_000
+_PRIOR_OUTPUT_LIMIT = 8
+
+REPLAY_NAMESPACES = frozenset({"micro.events", "micro.status.events", "micro.status"})
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplayTape:
+    # Typed events are deeply immutable. Raw documents are detached on capture
+    # and copied again only when returned to a namespace/compatibility reader.
+    events: tuple[OrderBookEvent, ...]
+    dropped: int
+    cutoff_ts_ms: int | None
+    payloads: tuple[dict[str, Any], ...]
+    live: tuple[dict[str, Any], ...]
+    transitions: tuple[dict[str, Any], ...]
+    status_spans: tuple[dict[str, Any], ...]
+    status: dict[str, Any] | None
+    prior_outputs: tuple[dict[str, Any], ...]
+
+
+@dataclass
+class _CycleReplayScope:
+    tapes: dict[tuple[int, str, str], _ReplayTape] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+_CYCLE_REPLAY: ContextVar[_CycleReplayScope | None] = ContextVar(
+    "cycle_replay_tape", default=None,
+)
+
+
+@asynccontextmanager
+async def cycle_replay_tape() -> AsyncIterator[None]:
+    """Host-owned scope: freeze each market tape on its first replay read.
+
+    All turns and child tasks share the same read-only snapshot for an identity.
+    Concurrent cycles use independent scopes; an unused scope performs no I/O.
+    """
+    token = _CYCLE_REPLAY.set(_CycleReplayScope())
+    try:
+        yield
+    finally:
+        _CYCLE_REPLAY.reset(token)
+
+
+def _tape_key(store: Any, symbol: str, venue: str) -> tuple[int, str, str]:
+    return id(store), symbol.upper(), venue.lower()
+
+
+def _cached_tape(store: Any, symbol: str, venue: str) -> _ReplayTape | None:
+    cycle = _CYCLE_REPLAY.get()
+    return None if cycle is None else cycle.tapes.get(_tape_key(store, symbol, venue))
+
+
+def replay_tape_provenance(store: Any, symbol: str, venue: str) -> dict[str, Any]:
+    """Receipt/payload metadata; never initializes or advances the cutoff."""
+    tape = _cached_tape(store, symbol, venue)
+    return {} if tape is None else {"replay_cutoff_ts_ms": tape.cutoff_ts_ms}
+
+
+def _with_replay_cutoff(dispatch):
+    """Add provenance after a replay dispatch, outside the fitter/hash domain."""
+    @wraps(dispatch)
+    async def wrapped(store: Any, symbol: str, venue: str, *args: Any, **kwargs: Any):
+        payload, receipt = await dispatch(store, symbol, venue, *args, **kwargs)
+        provenance = replay_tape_provenance(store, symbol, venue)
+        if provenance and receipt.get("result") == "ok":
+            detail = receipt.get("detail")
+            if isinstance(detail, dict):
+                receipt = {**receipt, "detail": {**detail, **provenance}}
+            if isinstance(payload, dict):
+                payload = {**payload, **provenance}
+        return payload, receipt
+
+    return wrapped
+
+
+def _event_key(row: Any) -> tuple[int, int] | None:
+    try:
+        current = row["current"]
+        return int(current["exchange_ts_ms"]), int(current["update_id"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+async def _read_status_transitions(
+    store: Any, ids: dict[str, str], *, bounded: bool = False,
+) -> list[Any]:
+    try:
+        if bounded:
+            rows = await store.read("micro.status.events", ids=ids,
+                                    count=_STATUS_TRANSITION_LIMIT, newest_first=True)
+            return list(reversed(rows or []))
+        return await store.read("micro.status.events", ids=ids, newest_first=False) or []
+    except Exception:
+        return []
+
+
+async def _read_capture_status(store: Any, ids: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        row = await store.read("micro.status", ids=ids)
+    except Exception:
+        return None
+    return deepcopy(row) if isinstance(row, dict) else None
+
+
+async def _read_frozen_prior_outputs(
+    postgres: Any | None, symbol: str, venue: str,
+) -> tuple[dict[str, Any], ...]:
+    if postgres is None:
+        return ()
+    try:
+        rows = await postgres.read_recent_canonical_outputs(
+            symbol, venue=venue, limit=_PRIOR_OUTPUT_LIMIT,
+        )
+        return tuple(deepcopy(rows or ()))
+    except Exception:
+        return ()
+
+
+async def _read_durable_watermark(postgres: Any | None, symbol: str, venue: str) -> int | None:
+    if postgres is not None:
+        try:
+            return await postgres.latest_microstructure_tape_ts(symbol, venue)
+        except Exception:
+            pass
+    return None
+
+
+async def _read_bounded_durable(
+    postgres: Any, symbol: str, venue: str, *, watermark: int, live_head: int,
+) -> list[dict[str, Any]]:
+    """Use the observed PG watermark as an inclusive SQL upper bound.
+
+    The SQL reader is ascending. If the limit fills, shrink from the *old*
+    end and retry so the latest data isn't silently replaced by old rows.
+    """
+    try:
+        since = max(0, max(watermark, live_head) - _CYCLE_LOOKBACK_MS)
+        if since > watermark:
+            return []
+        while True:
+            rows = await postgres.read_microstructure_tape_events(
+                symbol, venue, start_ts_ms=since, end_ts_ms=watermark, limit=_CYCLE_EVENT_LIMIT,
+            )
+            if len(rows) < _CYCLE_EVENT_LIMIT or since == watermark:
+                # Defend the cutoff even for stores that ignore the SQL kwargs.
+                return [row for row in rows if (key := _event_key(row)) is None
+                        or since <= key[0] <= watermark]
+            since += max(1, (watermark - since) // 2)
+    except Exception:
+        return []
+
+
+async def _capture_replay_tape(
+    store: Any, symbol: str, venue: str, *, postgres: Any | None,
+) -> _ReplayTape:
+    import market_service.microstructure as fm
+
+    ids = {"venue": venue, "symbol": symbol}
+
+    async def read_live() -> tuple[dict[str, Any], ...]:
+        rows = await store.read("micro.events", ids=ids, count=_REDIS_EVENT_LIMIT,
+                                newest_first=True)
+        return tuple(deepcopy((rows or [])[:_REDIS_EVENT_LIMIT][::-1]))
+
+    async def read_transitions() -> tuple[dict[str, Any], ...]:
+        rows = await _read_status_transitions(store, ids, bounded=True)
+        return tuple(deepcopy(rows))
+
+    live, transitions, status, prior_outputs, watermark = await asyncio.gather(
+        read_live(), read_transitions(), _read_capture_status(store, ids),
+        _read_frozen_prior_outputs(postgres, symbol, venue),
+        _read_durable_watermark(postgres, symbol, venue),
+    )
+    durable = []
+    if watermark is not None:
+        live_head = max((key[0] for row in live if (key := _event_key(row))), default=0)
+        durable = await _read_bounded_durable(postgres, symbol, venue,
+                                             watermark=watermark, live_head=live_head)
+    payloads = _merge_tape_payloads(live, tuple(deepcopy(durable)))
+    events, dropped = fm.replay_events_from_payloads(payloads)
+    cutoff = events[-1].current.exchange_ts_ms if events else None
+    if cutoff is not None:
+        since = cutoff - _CYCLE_LOOKBACK_MS
+        events = [e for e in events if e.current.exchange_ts_ms >= since][-_CYCLE_EVENT_LIMIT:]
+        payloads = [row for row in payloads if (key := _event_key(row)) is None
+                    or key[0] >= since][-_CYCLE_EVENT_LIMIT:]
+    return _ReplayTape(
+        events=tuple(events), dropped=dropped, cutoff_ts_ms=cutoff,
+        payloads=tuple(payloads), live=live, transitions=transitions,
+        status_spans=tuple(_spans_from_status_transitions(transitions)),
+        status=status, prior_outputs=prior_outputs,
+    )
+
+
+async def _frozen_replay_tape(
+    store: Any, symbol: str, venue: str, *, postgres: Any | None,
+) -> _ReplayTape | None:
+    cycle = _CYCLE_REPLAY.get()
+    if cycle is None:
+        return None
+    key = _tape_key(store, symbol, venue)
+    async with cycle.lock:
+        if key not in cycle.tapes:
+            cycle.tapes[key] = await _capture_replay_tape(store, key[1], key[2], postgres=postgres)
+        return cycle.tapes[key]
+
+
+async def read_replay_namespace(
+    store: Any, namespace: str, *, symbol: str, venue: str,
+    count: int | None = None, newest_first: bool = True, postgres: Any | None = None,
+) -> Any:
+    """Preserve the Redis namespace view, but lease it from the cycle snapshot."""
+    tape = await _frozen_replay_tape(store, symbol, venue, postgres=postgres)
+    if tape is None:
+        kwargs = {} if namespace == "micro.status" else {
+            "count": count, "newest_first": newest_first,
+        }
+        return await store.read(namespace, ids={"symbol": symbol.upper(), "venue": venue}, **kwargs)
+    if namespace == "micro.status":
+        return deepcopy(tape.status)
+    rows = tape.live if namespace == "micro.events" else tape.transitions
+    if count is not None and count < 0:
+        raise ValueError("count must be non-negative")
+    if newest_first:
+        tail = rows if count is None else rows[len(rows) - count if count < len(rows) else 0:]
+        return deepcopy(list(reversed(tail)))
+    return deepcopy(list(rows[:count]))
+
+
+def frozen_prior_outputs(store: Any, symbol: str, venue: str) -> tuple[dict[str, Any], ...] | None:
+    tape = _cached_tape(store, symbol, venue)
+    return None if tape is None else deepcopy(tape.prior_outputs)
 
 # The capture heartbeat is the interval cadence (default 10s) and a healthy
 # perps book yields events far more often than that. An inter-event hole of
@@ -47,10 +295,7 @@ async def _read_windowed_events(
     dropped)``. The window is anchored on the newest event (live or durable)
     and [start, end] is a reproducible closed interval.
     """
-    import market_service.microstructure as fm
-
-    payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-    events, dropped = fm.replay_events_from_payloads(payloads)
+    events, dropped = await _read_replay_events(store, symbol, venue, postgres=postgres)
     if not events:
         return [], [], 0, 0, dropped
     end_ts = events[-1].current.exchange_ts_ms
@@ -59,10 +304,32 @@ async def _read_windowed_events(
     return events, windowed, start_ts, end_ts, dropped
 
 
+async def _read_replay_events(
+    store: Any, symbol: str, venue: str, *, postgres: Any | None = None,
+) -> tuple[list[OrderBookEvent], int]:
+    tape = await _frozen_replay_tape(store, symbol, venue, postgres=postgres)
+    if tape is not None:
+        return list(tape.events), tape.dropped
+    import market_service.microstructure as fm
+
+    payloads = await _read_live_tape_payloads(store, symbol, venue, postgres=postgres)
+    return fm.replay_events_from_payloads(payloads)
+
+
 async def _read_tape_payloads(
     store: Any, symbol: str, venue: str, *, postgres: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Durable-forced tape read: durable rows merged with the live stream.
+    """Compatibility reader for raw replay payloads."""
+    tape = await _frozen_replay_tape(store, symbol, venue, postgres=postgres)
+    if tape is not None:
+        return deepcopy(list(tape.payloads))
+    return await _read_live_tape_payloads(store, symbol, venue, postgres=postgres)
+
+
+async def _read_live_tape_payloads(
+    store: Any, symbol: str, venue: str, *, postgres: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Unscoped durable-forced tape read; retain the standalone behavior.
 
     Dedupe key is (update_id, exchange_ts_ms) — the same idempotency the
     durable table enforces. Sort is (exchange_ts_ms, update_id). Durable
@@ -82,29 +349,29 @@ async def _read_tape_payloads(
         durable = await postgres.read_microstructure_tape_events(sym, venue)
     except Exception:
         return live
-    durable_keys = {
-        ((row.get("current") or {}).get("update_id"),
-         (row.get("current") or {}).get("exchange_ts_ms"))
-        for row in durable
-    }
-    merged = list(durable)
-    seen = set(durable_keys)
-    for row in live:
-        current = row.get("current") or {}
-        key = (current.get("update_id"), current.get("exchange_ts_ms"))
-        if key in seen:
-            continue
-        seen.add(key)
-        merged.append(row)
-    merged.sort(key=lambda row: (
-        int((row.get("current") or {}).get("exchange_ts_ms") or 0),
-        int((row.get("current") or {}).get("update_id") or 0),
-    ))
+    return _merge_tape_payloads(live, durable)
+
+
+def _merge_tape_payloads(
+    live: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    durable: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[int, int]] = set()
+    for source in (durable, live):
+        for row in source:
+            key = _event_key(row)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            merged.append(row)
+    merged.sort(key=lambda row: _event_key(row) or (-1, -1))
     return merged
 
 
 def _spans_from_status_transitions(
-    transitions: list[Any],
+    transitions: list[Any] | tuple[dict[str, Any], ...],
 ) -> list[dict[str, Any]]:
     """Derive window-scoped degraded spans from capture status transitions.
 
@@ -171,16 +438,15 @@ def _spans_from_discontinuities(
 
 async def _degraded_spans(
     store: Any, symbol: str, venue: str, *,
-    windowed: list[Any], max_event_gap_ms: int,
+    windowed: list[Any], max_event_gap_ms: int, postgres: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Window-scoped quality spans: status-transition ledger + discontinuities."""
     spans = _spans_from_discontinuities(windowed, max_event_gap_ms)
-    try:
-        transitions = await store.read("micro.status.events", ids={"venue": venue, "symbol": symbol.upper()}, newest_first=False)
-    except Exception:
-        transitions = []
-    status_spans = _spans_from_status_transitions(transitions)
-    return spans + status_spans
+    tape = await _frozen_replay_tape(store, symbol, venue, postgres=postgres)
+    if tape is not None:
+        return spans + deepcopy(list(tape.status_spans))
+    transitions = await _read_status_transitions(store, {"venue": venue, "symbol": symbol.upper()})
+    return spans + _spans_from_status_transitions(transitions)
 
 
 def _safe_ts(row: dict[str, Any]) -> int | None:
@@ -193,17 +459,18 @@ def _safe_ts(row: dict[str, Any]) -> int | None:
 
 
 async def degraded_spans_in_window(
-    store: Any, symbol: str, venue: str, *, window_ms: int,
+    store: Any, symbol: str, venue: str, *, window_ms: int, postgres: Any | None = None,
 ) -> int:
     """Count degraded spans overlapping the recent window (gate input).
 
     Window-scoped: spans fully older than the window do not gate the cycle.
     Never reads the cumulative ``sequence_gaps`` transport counter.
     """
-    try:
-        transitions = await store.read("micro.status.events", ids={"venue": venue, "symbol": symbol.upper()}, newest_first=False)
-    except Exception:
-        return 0
+    tape = await _frozen_replay_tape(store, symbol, venue, postgres=postgres)
+    if tape is not None:
+        transitions = tape.transitions
+    else:
+        transitions = await _read_status_transitions(store, {"venue": venue, "symbol": symbol.upper()})
     rows = [t for t in transitions if isinstance(t, dict)]
     if not rows:
         return 0
@@ -220,7 +487,7 @@ async def _forward_replay_inputs(
     postgres: Any | None = None,
     max_event_gap_ms: int = DEFAULT_MAX_EVENT_GAP_MS,
 ) -> tuple[list[Any], list[Any], list[tuple[int, Any]], list[Any], dict[str, int]]:
-    """Replay one forward window with interval features attached to events.
+    """Replay one forward window with causal bucket-prefix features.
 
     I/O lives here (durable tape + ledger + status reads); all vector/join
     math is owned by ``fitting_route_c.replay_forward_window`` so every
@@ -234,11 +501,11 @@ async def _forward_replay_inputs(
         store, symbol, venue, window_minutes=window_minutes, postgres=postgres)
     if not events or not windowed:
         return [], [], [], [], {"excluded_total": 0}
-    intervals = fm.replay_intervals(windowed, interval_ms=10_000)
     spans = await _degraded_spans(
-        store, symbol, venue, windowed=windowed, max_event_gap_ms=max_event_gap_ms)
+        store, symbol, venue, windowed=windowed, max_event_gap_ms=max_event_gap_ms,
+        postgres=postgres)
     vectors, mids, pairs, log = fm.replay_forward_window(
-        windowed, intervals, symbol=symbol, venue=venue,
+        windowed, symbol=symbol, venue=venue,
         tick_size=Decimal(str(tick_size)),
         window_start_ms=start_ts, window_end_ms=end_ts,
         degraded_spans=spans,

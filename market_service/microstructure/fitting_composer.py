@@ -449,10 +449,11 @@ def assemble_forecast_result(
                 dist = distribution or predict_distribution(fit, x, calibration=calibration) if x else distribution or {}
                 multivariate = dict(dist or {})
                 if calibration is not None:
-                    multivariate["calibration"] = calibration
-                    multivariate["probability_status"] = (
-                        "validated" if calibration.get("status") == "passed" else "refused"
-                    )
+                    multivariate.setdefault("calibration", calibration)
+                if fit.bridge:
+                    forecast_type = "long_horizon_bridge"
+                    horizon_regime = "long"
+                    assumptions["bridge"] = dict(fit.bridge)
             else:
                 multivariate = None
             validation_state = str(fit.validation_status or fit.status)
@@ -475,10 +476,17 @@ def assemble_forecast_result(
             "n_observations": fit.n_obs,
             "n_train": fit.n_train,
             "n_oos": fit.n_oos,
+            "split_method": fit.split_method,
+            "oos_cutoff_ts_ms": fit.oos_cutoff_ts_ms,
+            "n_train_purged": fit.n_train_purged,
+            "n_train_unresolved": fit.n_train_unresolved,
+            "n_oos_unresolved": fit.n_oos_unresolved,
+            **({"source_oos": dict(fit.bridge.get("source_oos") or {})} if fit.bridge else {}),
             "oos_skill": fit.oos_skill,
             "oos_r2": fit.oos_r2,
             "baseline_oos_r2": fit.baseline_oos_r2,
-            "calibration_status": (calibration or {}).get("status", "not_run"),
+            "calibration_status": ("not_tested" if fit.bridge else
+                                   (calibration or {}).get("status", "not_run")),
         })
     if scenario is not None:
         diagnostics.update({
@@ -583,6 +591,8 @@ def assemble_evidence_v2(
         sort_keys=True).encode()).hexdigest()
     dist = distribution or {}
     scen = scenario or {}
+    targets = scen.get("targets") or []
+    invalidations = scen.get("invalidations") or []
     hyp = hypothesis.to_dict() if hypothesis is not None and hasattr(hypothesis, "to_dict") else (hypothesis or None)
     return MicrostructureEvidenceV2(
         symbol=symbol.upper(), venue=venue, evidence_id=evidence_id,
@@ -598,8 +608,8 @@ def assemble_evidence_v2(
         interval_lo_95=dist.get("interval_lo_95"),
         interval_hi_95=dist.get("interval_hi_95"),
         p_positive=dist.get("p_positive"),
-        p_target={"curves": scen.get("targets")} if scen.get("targets") else None,
-        p_invalidation={"curves": scen.get("invalidations")} if scen.get("invalidations") else None,
+        p_target={"curves": targets} if any(row.get("p_ge") is not None for row in targets) else None,
+        p_invalidation={"curves": invalidations} if any(row.get("p_le") is not None for row in invalidations) else None,
         hypothesis=(hyp.get("hypothesis_id") if isinstance(hyp, dict) else None),
         effect=(hyp.get("effect") if isinstance(hyp, dict) else None),
         evidence=hyp,

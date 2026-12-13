@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
-from .replay_adapter import _read_tape_payloads
+from .replay_adapter import _read_windowed_events, _with_replay_cutoff, frozen_prior_outputs
 from .tick_guard import _frozen_tick
 
 def _price_fit_from_dict(data: dict[str, Any]) -> Any | None:
@@ -85,7 +85,7 @@ def _depth_fit_from_dict(data: dict[str, Any]) -> Any | None:
 
 async def _load_prior_block_fits(
     postgres: Any | None, symbol: str, venue: str,
-    *, interval_seconds: int, limit: int = 8,
+    *, interval_seconds: int, limit: int = 8, store: Any = None,
 ) -> list[Any]:
     """Load prior-cycle price-impact fits so depth scaling is identified.
 
@@ -95,13 +95,15 @@ async def _load_prior_block_fits(
     non-sensitivity, distinct fit_ids. Empty on any failure (fit degrades
     to single-block, never fabricates).
     """
-    if postgres is None:
-        return []
-    try:
-        rows = await postgres.read_recent_canonical_outputs(
-            symbol, venue=venue, limit=limit,
-        )
-    except Exception:
+    frozen_rows = frozen_prior_outputs(store, symbol, venue) if store is not None else None
+    if frozen_rows is not None:
+        rows = frozen_rows[:limit]
+    elif postgres is not None:
+        try:
+            rows = await postgres.read_recent_canonical_outputs(symbol, venue=venue, limit=limit)
+        except Exception:
+            return []
+    else:
         return []
     fits: list[Any] = []
     seen: set[str] = set()
@@ -125,6 +127,7 @@ async def _load_prior_block_fits(
     return fits
 
 
+@_with_replay_cutoff
 async def _tool_fit_beta(
     store: RedisRuntimeStore, symbol: str, venue: str, args: dict[str, Any],
     *, postgres: Any | None = None,
@@ -151,18 +154,14 @@ async def _tool_fit_beta(
         window_m = int(args.get("window_minutes") or 30)
         tick = Decimal(_frozen_tick(symbol, venue, args.get("tick_size")) or "0")
 
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, dropped = fitting_mod.replay_events_from_payloads(payloads)
+        events, windowed, _start, end_ts, dropped = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_m, postgres=postgres,
+        )
         if len(events) < 2:
             return None, capability_log_entry(
                 cap.name, scope, "ok",
                 detail={"status": "insufficient", "reason": "fewer than 2 events"},
             )
-        window_ms = window_m * 60_000
-        end_ts = events[-1].current.exchange_ts_ms
-        windowed = [
-            e for e in events if e.current.exchange_ts_ms >= end_ts - window_ms
-        ]
         intervals = fitting_mod.replay_intervals(windowed, interval_ms=interval_s * 1_000)
         if intervals and intervals[-1].end_ts_ms > end_ts:
             intervals = intervals[:-1]
@@ -174,7 +173,7 @@ async def _tool_fit_beta(
         }
         evidence_id = f"ev-{fitting_mod.input_hash(intervals, fit_config)[:16]}"
         prior_fits = await _load_prior_block_fits(
-            postgres, symbol, venue, interval_seconds=interval_s,
+            postgres, symbol, venue, interval_seconds=interval_s, store=store,
         )
         evidence = fitting_mod.assemble_evidence(
             intervals, symbol=symbol, venue=venue, tick_size=tick,

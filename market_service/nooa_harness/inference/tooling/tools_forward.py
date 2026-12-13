@@ -12,6 +12,7 @@ from .history_adapter import (
 from .replay_adapter import (
     _forward_replay_inputs,
     _read_windowed_events,
+    _with_replay_cutoff,
 )
 from .tick_guard import _frozen_tick
 
@@ -91,14 +92,14 @@ async def _forward_core(
             "tick_size": frozen}
 
 
+@_with_replay_cutoff
 async def dispatch_calc_feature_build(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     postgres: Any | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Tool: calc.feature.build — xt-v2 vector from the latest event window."""
-    from decimal import Decimal
+    from market_service.microstructure.fitting_route_c import replay_forward_features
 
-    import market_service.microstructure as fm
     cap = CAPABILITIES["calc.feature.build"]
     scope = {"symbol": symbol.upper(), "venue": venue, "window_minutes": window_minutes}
     try:
@@ -108,13 +109,11 @@ async def dispatch_calc_feature_build(
         if not events:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no events in ledger"})
-        intervals = fm.replay_intervals(windowed, interval_ms=10_000)
-        last_iv = intervals[-1] if intervals else None
-        quote = windowed[-1].current
-        vec = fm.build_feature_vector(symbol=symbol, venue=venue, ts_ms=quote.exchange_ts_ms,
-            ofi=last_iv.ofi if last_iv else None,
-            average_depth=last_iv.average_depth if last_iv else None,
-            quote=quote, quality=last_iv.quality if last_iv else "exact_feed")
+        vectors, _ = replay_forward_features(windowed, symbol=symbol, venue=venue)
+        if not vectors:
+            return None, capability_log_entry(cap.name, scope, "ok",
+                detail={"status": "refused", "reason": "no forward feature vectors"})
+        vec = vectors[-1]
         return vec.to_dict(), capability_log_entry(cap.name, scope, "ok",
             detail={"vector_version": vec.vector_version, "fields": sorted(vec.fields)})
     except CapabilityDenied as exc:
@@ -123,6 +122,7 @@ async def dispatch_calc_feature_build(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_forward_join(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     tick_size: str | None = None, postgres: Any | None = None,
@@ -140,23 +140,30 @@ async def dispatch_calc_forward_join(
         windowed, vecs, mids, pairs, log = await _forward_replay_inputs(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
+        labeled_by_horizon = {
+            f"ms_{h}": sum(pair.y_ticks.get(h) is not None for pair in pairs)
+            for h in fm.FORWARD_HORIZONS_MS
+        }
+        metrics = {"n_vectors": len(vecs), "n_pairs": len(pairs),
+                   "labeled_by_horizon": labeled_by_horizon}
         if not windowed:
-            return None, capability_log_entry(cap.name, scope, "ok",
-                detail={"status": "refused", "reason": "no events in ledger"})
+            return None, capability_log_entry(cap.name, scope, "ok", detail={
+                **metrics, "status": "refused", "reason": "no events in ledger"})
         if not pairs:
             return None, capability_log_entry(cap.name, scope, "ok", detail={
-                **log, "status": "refused", "reason": "no paired observations",
-                "n_pairs": 0,
-            })
-        return {"n_pairs": len(pairs), "exclusion_log": log,
+                **metrics, **log, "status": "refused", "reason": "no paired observations"})
+        coverage = {"first_event_ts_ms": windowed[0].current.exchange_ts_ms,
+                    "last_event_ts_ms": windowed[-1].current.exchange_ts_ms}
+        return {**metrics, "exclusion_log": log, "coverage": coverage,
                 "sample": [p.to_dict() for p in pairs[:5]]}, capability_log_entry(
-            cap.name, scope, "ok", detail={"n_pairs": len(pairs), **log})
+            cap.name, scope, "ok", detail={**metrics, **log, "coverage": coverage})
     except CapabilityDenied as exc:
         return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
     except Exception as exc:
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_forward_fit(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     horizon_ms: int = 5_000, tick_size: str | None = None, postgres: Any | None = None,
@@ -193,6 +200,7 @@ async def dispatch_calc_forward_fit(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_forward_distribution(
     store: RedisRuntimeStore, symbol: str, venue: str, *, horizon_ms: int = 5_000,
     theta_ticks: Any | None = None, window_minutes: int = 30, tick_size: str | None = None,
@@ -231,6 +239,7 @@ async def dispatch_calc_forward_distribution(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_forward_scenario(
     store: RedisRuntimeStore, symbol: str, venue: str, *, horizon_ms: int = 5_000,
     targets: list[Any] | None = None, invalidations: list[Any] | None = None,
@@ -284,6 +293,7 @@ async def dispatch_calc_forward_scenario(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_forward_forecast(
     store: RedisRuntimeStore, symbol: str, venue: str, *,
     horizon_ms: int = 5_000, window_minutes: int = 30,

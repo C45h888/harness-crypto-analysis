@@ -589,7 +589,7 @@ class MicrostructureEvidence:
 # ---------------------------------------------------------------------------
 
 FEATURE_VECTOR_VERSION = "xt-v2"
-FORWARD_MODEL_VERSION = "forward-ols-v2"
+FORWARD_MODEL_VERSION = "forward-ols-v3"
 HYPOTHESIS_VERSION = "hyp-v1"
 EVIDENCE_V2_VERSION = "evidence-v2"
 
@@ -668,7 +668,7 @@ class FeatureVector:
 
 @dataclass(frozen=True)
 class ForwardObservation:
-    """D3 (X_t, {Y_t(h)}) pair with exclusion reasons per horizon."""
+    """D3 pair with exclusion reasons and actual resolving quote time per horizon."""
 
     x: FeatureVector
     y_ticks: dict[int, str | None]
@@ -676,6 +676,8 @@ class ForwardObservation:
     price_source: str
     excluded: dict[int, str]
     schema_version: int = MICROSTRUCTURE_SCHEMA_VERSION
+    # Absent for excluded labels and historical rows without provenance.
+    resolved_target_ts_ms: dict[int, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -685,6 +687,7 @@ class ForwardObservation:
             "y_quote": {str(k): v for k, v in self.y_quote.items()},
             "price_source": self.price_source,
             "excluded": {str(k): v for k, v in self.excluded.items()},
+            "resolved_target_ts_ms": {str(k): v for k, v in self.resolved_target_ts_ms.items()},
         }
 
     @classmethod
@@ -696,6 +699,8 @@ class ForwardObservation:
             y_quote={int(k): v for k, v in (payload.get("y_quote") or {}).items()},
             price_source=str(payload.get("price_source", "microstructure_mid")),
             excluded={int(k): str(v) for k, v in (payload.get("excluded") or {}).items()},
+            resolved_target_ts_ms={int(k): v for k, v in (payload.get("resolved_target_ts_ms") or {}).items()
+                                   if type(v) is int},
             schema_version=int(payload.get("schema_version", MICROSTRUCTURE_SCHEMA_VERSION)),
         )
 
@@ -747,6 +752,10 @@ class ForwardFit:
     oos_cut: int = 0
     # Long-horizon projection receipt (horizon_bridge): None on a native fit.
     bridge: dict[str, Any] | None = None
+    oos_cutoff_ts_ms: int | None = None
+    n_train_purged: int = 0
+    n_train_unresolved: int = 0
+    n_oos_unresolved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -784,7 +793,11 @@ class ForwardFit:
             "probability_status": self.probability_status,
             "oos_betas": dict(self.oos_betas),
             "oos_resid_std": self.oos_resid_std,
-            "oos_cut": self.oos_cut,
+            "oos_cut": self.oos_cut,  # index before any purge, not the retained train count
+            "oos_cutoff_ts_ms": self.oos_cutoff_ts_ms,
+            "n_train_purged": self.n_train_purged,
+            "n_train_unresolved": self.n_train_unresolved,
+            "n_oos_unresolved": self.n_oos_unresolved,
             "bridge": dict(self.bridge) if self.bridge else None,
         }
 
@@ -827,6 +840,10 @@ class ForwardFit:
             oos_betas={str(k): str(v) for k, v in (payload.get("oos_betas") or {}).items()},
             oos_resid_std=payload.get("oos_resid_std"),
             oos_cut=int(payload.get("oos_cut") or 0),
+            oos_cutoff_ts_ms=payload.get("oos_cutoff_ts_ms"),
+            n_train_purged=int(payload.get("n_train_purged") or 0),
+            n_train_unresolved=int(payload.get("n_train_unresolved") or 0),
+            n_oos_unresolved=int(payload.get("n_oos_unresolved") or 0),
             bridge=payload.get("bridge"),
         )
 

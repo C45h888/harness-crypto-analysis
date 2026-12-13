@@ -67,6 +67,7 @@ from .chain import (
 from ..principles import evaluate_principles, render_findings
 from .. import gates
 from ..cadence import INTERVAL_SECONDS, WINDOW_MINUTES
+from ..evidence import ABSORPTION_TOOL, comparison_horizon, requests_flow_comparison
 from ..ledger import CONTEXT_KINDS, LedgerKind, ledger_rows, render_ledger
 
 
@@ -564,12 +565,22 @@ class InferenceEngine:
                 # pre-registration, hashed into a stable id. Without this the
                 # tool's hypothesis_id precondition was unsatisfiable and H0
                 # could never be tested. An explicit id still wins.
-                _hid, _h0, _h1 = _derived_hypothesis_id(ctx, st)
+                _hid, _, _ = _derived_hypothesis_id(ctx, st)
                 args.setdefault("hypothesis_id", _hid)
-                if _h0:
-                    args.setdefault("h0", _h0)
-                if _h1:
-                    args.setdefault("h1", _h1)
+                # These are attribution labels, not selectors. Keep the
+                # actual test's default labels even when the task proposes
+                # a different question (e.g. continuation vs absorption).
+                args.pop("h0", None)
+                args.pop("h1", None)
+            if requests_flow_comparison(getattr(ctx, "task", None)):
+                horizon = comparison_horizon(st.task_plan)
+                if canonical == ABSORPTION_TOOL or (horizon and canonical in {
+                    "calc.forward.fit", "calc.forward.distribution", "calc.forward.forecast",
+                    "calc.hypothesis.test",
+                }):
+                    # These canonical receipts must answer the same horizon;
+                    # ancillary multi-horizon work (decay/audit) remains independent.
+                    args["horizon_ms"] = horizon
             # The plan-bound forecast is acquired outside this dispatcher;
             # a model forecast can earn proof only in the live interpret slot.
             if canonical == "calc.forward.forecast" and (

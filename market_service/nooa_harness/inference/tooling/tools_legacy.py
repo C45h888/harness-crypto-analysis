@@ -9,10 +9,11 @@ from .history_adapter import (
     _price_fit_from_dict,
     _tool_fit_beta,
 )
-from .replay_adapter import _read_tape_payloads
+from .replay_adapter import _read_replay_events, _read_windowed_events, _with_replay_cutoff
 from .registry import _bounded
 from .tick_guard import _frozen_tick
 
+@_with_replay_cutoff
 async def dispatch_calc_ofi_intervals(
     store: RedisRuntimeStore, symbol: str, venue: str, *, interval_ms: int = 10_000, window_minutes: int = 30,
     postgres: Any | None = None,
@@ -23,11 +24,9 @@ async def dispatch_calc_ofi_intervals(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_ms": interval_ms, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, dropped = fm.replay_events_from_payloads(payloads)
-        window_ms = window_minutes * 60_000
-        end_ts = events[-1].current.exchange_ts_ms if events else 0
-        windowed = [e for e in events if e.current.exchange_ts_ms >= end_ts - window_ms] if events else []
+        _, windowed, _, _, dropped = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        )
         intervals = fm.replay_intervals(windowed, interval_ms=interval_ms)
         # Return OFI-only projection (paper Cont OFI_k), AD stripped for split discipline
         projected = [{"start_ts_ms": i.start_ts_ms, "end_ts_ms": i.end_ts_ms, "ofi": str(i.ofi), "event_count": i.event_count, "quality": i.quality} for i in intervals]
@@ -38,6 +37,7 @@ async def dispatch_calc_ofi_intervals(
         return [], capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_ad_average(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     postgres: Any | None = None,
@@ -50,11 +50,9 @@ async def dispatch_calc_ad_average(
     scope = {"symbol": symbol.upper(), "venue": venue, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, dropped = fm.replay_events_from_payloads(payloads)
-        window_ms = window_minutes * 60_000
-        end_ts = events[-1].current.exchange_ts_ms if events else 0
-        windowed = [e for e in events if e.current.exchange_ts_ms >= end_ts - window_ms] if events else []
+        _, windowed, _, _, dropped = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        )
         intervals = fm.replay_intervals(windowed, interval_ms=10_000)
         # AD per block via DepthAverager semantics: mean (qB+qA)/2
         ads = [str(i.average_depth) if i.average_depth is not None else None for i in intervals]
@@ -68,6 +66,7 @@ async def dispatch_calc_ad_average(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_observation_build(
     store: RedisRuntimeStore, symbol: str, venue: str, *, interval_seconds: int = 10, window_minutes: int = 30,
     postgres: Any | None = None,
@@ -80,11 +79,9 @@ async def dispatch_calc_observation_build(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_seconds": interval_seconds, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, dropped = fm.replay_events_from_payloads(payloads)
-        window_ms = window_minutes * 60_000
-        end_ts = events[-1].current.exchange_ts_ms if events else 0
-        windowed = [e for e in events if e.current.exchange_ts_ms >= end_ts - window_ms] if events else []
+        _, windowed, _, _, dropped = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        )
         intervals = fm.replay_intervals(windowed, interval_ms=interval_seconds*1000)
         from market_service.microstructure.tick import resolve_tick_size
         observations, excluded = fm.build_observations(intervals, tick_size=resolve_tick_size(symbol, venue))
@@ -96,6 +93,7 @@ async def dispatch_calc_observation_build(
         return [], capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_fit_price_impact(
     store: RedisRuntimeStore, symbol: str, venue: str, *, interval_seconds: int = 10, window_minutes: int = 30,
     postgres: Any | None = None,
@@ -108,9 +106,9 @@ async def dispatch_calc_fit_price_impact(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_seconds": interval_seconds}
     try:
         cap.validate_scope(symbol, venue)
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, _ = fm.replay_events_from_payloads(payloads)
-        windowed = [e for e in events if e.current.exchange_ts_ms >= (events[-1].current.exchange_ts_ms - window_minutes*60_000)] if events else []
+        _, windowed, _, _, _ = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        )
         intervals = fm.replay_intervals(windowed, interval_ms=interval_seconds*1000)
         from market_service.microstructure.tick import resolve_tick_size
         fit, _ = fm.fit_price_impact(intervals, symbol=symbol, venue=venue, tick_size=resolve_tick_size(symbol, venue), interval_seconds=interval_seconds)
@@ -121,6 +119,7 @@ async def dispatch_calc_fit_price_impact(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_fit_depth_scaling(
     store: RedisRuntimeStore, symbol: str, venue: str,
     postgres: Any | None = None,
@@ -132,8 +131,7 @@ async def dispatch_calc_fit_depth_scaling(
     try:
         cap.validate_scope(symbol, venue)
         # For split discipline, we can only fit depth scaling from history — single window gives n_blocks=1 → insufficient by design
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, _ = fm.replay_events_from_payloads(payloads)
+        events, _ = await _read_replay_events(store, symbol, venue, postgres=postgres)
         intervals = fm.replay_intervals(events, interval_ms=10_000)
         from market_service.microstructure.tick import resolve_tick_size
         fit, _ = fm.fit_price_impact(intervals, symbol=symbol, venue=venue, tick_size=resolve_tick_size(symbol, venue), interval_seconds=10) if intervals else (None,None)
@@ -147,6 +145,7 @@ async def dispatch_calc_fit_depth_scaling(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_derived_diagnostic(
     store: RedisRuntimeStore, symbol: str, venue: str,
     *, interval_seconds: int = 10, window_minutes: int = 30,
@@ -203,8 +202,7 @@ async def dispatch_calc_derived_diagnostic(
                 )
             ofi_source = "scenario_arg"
         else:
-            payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-            events, _dropped = fm.replay_events_from_payloads(payloads)
+            events, _dropped = await _read_replay_events(store, symbol, venue, postgres=postgres)
             intervals = fm.replay_intervals(events, interval_ms=interval_seconds * 1_000)
             if not intervals:
                 return None, capability_log_entry(
@@ -255,6 +253,7 @@ async def dispatch_calc_derived_diagnostic(
         )
 
 
+@_with_replay_cutoff
 async def dispatch_calc_scenario_evaluate(
     store: RedisRuntimeStore, symbol: str, venue: str,
     *, target_price: Any | None = None, horizon: str = "1h",
@@ -339,8 +338,7 @@ async def dispatch_calc_scenario_evaluate(
                 cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "snapshot price non-positive"},
             )
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, _dropped = fm.replay_events_from_payloads(payloads)
+        events, _dropped = await _read_replay_events(store, symbol, venue, postgres=postgres)
         intervals = fm.replay_intervals(events, interval_ms=interval_seconds * 1_000)
         tick_dec = Decimal(_frozen_tick(symbol, venue, tick_size))
         try:

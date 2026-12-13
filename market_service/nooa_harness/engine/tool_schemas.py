@@ -98,13 +98,11 @@ TOOL_OUTPUT_SCHEMAS: dict[str, str] = {
 
     # ---- calc-forward package (horizon-native stack) ----
     "calc.forward.forecast": (
-        "{feature_vector: {vector_version: str, fields: {...}}, "
-        "forward_target: {horizon_ms: int, y_pred: str(decimal), "
-        "y_actual: str(decimal)|null, y_actual_ts_ms: int|null}, "
-        "train_oos: {train_n: int, oos_n: int, oos_rmse: str|null}, "
-        "calibration: {gated: bool, probability: str|null}, "
-        "regime: str(native|long_horizon), "
-        "assumptions: str, route_a_b_disagreement: {delta_ticks: str, ...}|null}"
+        "{horizon_ms: int, generated_at_ms: int, validation_state: str, "
+        "multivariate: {fit_id: str, expected_ticks: str, interval_lo_95: str|null, "
+        "interval_hi_95: str|null, p_positive: str|null, probability_reason: str|null, "
+        "calibration: {status: str, reason: str|null}}, "
+        "diagnostics: {oos_r2: str|null, baseline_oos_r2: str|null, ...}}"
     ),
     "calc.feature.build": (
         "{vector_version: str, fields: dict[str, str], schema_hash: str, "
@@ -112,22 +110,18 @@ TOOL_OUTPUT_SCHEMAS: dict[str, str] = {
         "dmu: str|null, obi: str|null, skew: str|null, cvd: str|null}}"
     ),
     "calc.forward.join": (
-        "{n_pairs: int, exclusion_log: list[str], "
-        "sample: array[{...}] — first 5 pairs}"
+        "{n_pairs: int (all observation rows, including rows missing a horizon label), "
+        "exclusion_log: {excluded_total: int, excluded_<horizon_ms>: int, ...}, sample: array[{...}]}"
     ),
     "calc.forward.fit": (
-        "{horizon_ms: int, feature_schema: str, "
-        "estimates: {coef: array[str], se: array[str], r2: str}, "
-        "train_n: int, oos_n: int, oos_metrics: {rmse: str|null, mae: str|null}, "
-        "status: str(validated|provisional|insufficient), "
-        "cont_univariate: {beta: str, r2: str}|null}"
+        "{horizon_ms: int, fit_id: str, betas: {feature: str}, n_obs: int, n_oos: int, "
+        "status: str(validated|provisional|insufficient), oos_r2: str|null, "
+        "baseline_oos_r2: str|null, oos_skill: str|null}"
     ),
     "calc.forward.distribution": (
-        "{horizon_ms: int, expected_delta: str(decimal), "
-        "pi_95_lo: str(decimal), pi_95_hi: str(decimal), "
-        "p_ge_theta: str(decimal)|null, p_ge_zero: str(decimal)|null, "
-        "status: str(validated|calibrated|insufficient)} — "
-        "null when fit insufficient"
+        "{horizon_ms: int, fit_id: str, expected_ticks: str, interval_lo_95: str|null, "
+        "interval_hi_95: str|null, p_positive: str|null, p_above_theta: str|null, "
+        "probability_status: str, probability_reason: str|null, calibration: {status: str, reason: str|null}}"
     ),
     "calc.forward.scenario": (
         "{horizon_ms: int, targets: array[{T: str, p_ge: str|null, "
@@ -144,9 +138,10 @@ TOOL_OUTPUT_SCHEMAS: dict[str, str] = {
 
     # ---- typed events ----
     "calc.events.absorption": (
-        "{events: array[{event_type: str, trigger_ts_ms: int, "
-        "price_impact_ticks: str, volume: str, duration_ms: int, ...}], "
-        "log: {...}, replay_agreement: {agreement: bool}}"
+        "{events: array[{ts_ms: int, side: str, replenish_count: int, price_response_ticks: str, ...}], "
+        "log: {...}, replay_agreement: {agreement: bool}, "
+        "comparison?: {status: str(observed|not_tested), horizon_ms: int, eligible_impulses: int, "
+        "continuation_like: int, absorption_like: int, mixed_or_neither: int, reason: str}}"
     ),
     "calc.events.walls": (
         "{events: array[{...}], log: {...}, "
@@ -255,15 +250,16 @@ TOOL_ARG_CONTRACTS: dict[str, str] = {
         "window_minutes: 15|30|60}"
     ),
     "calc.hypothesis.test": (
-        "{hypothesis_id: str (ENGINE-SUPPLIED when omitted — the directive's "
-        "H0/H1 is the pre-registration), horizon_ms: int, h0: str|null, h1: str|null, "
-        "m_tests: int>=1, window_minutes: 15|30|60}"
+        "{hypothesis_id: str (ENGINE-SUPPLIED when omitted), horizon_ms: int, "
+        "m_tests: int>=1, window_minutes: 15|30|60} — fixed positive-mean test at mean X, "
+        "not a test of arbitrary propositions"
     ),
     "calc.ofi.intervals": (
         "{interval_ms: int (10000 default)|interval_seconds: 10|15|30, window_minutes: 15|30|60}"
     ),
     "calc.depth.average": "{window_minutes: 15|30|60}",
-    "calc.events.absorption|calc.events.walls": "{window_minutes: 15|30|60}",
+    "calc.events.absorption": "{window_minutes: 15|30|60, horizon_ms?: int (host-bound for quote-response comparison)}",
+    "calc.events.walls": "{window_minutes: 15|30|60}",
     "calc.decay.report": "{window_minutes: 15|30|60}",
     "calc.discipline.audit": (
         "{window_minutes: 15|30|60, cost_statement: str|null}"
@@ -508,9 +504,8 @@ def build_data_check_block(accumulated: dict[str, Any]) -> str:
         fit_r2: Any = None
         fit_n: Any = None
         if isinstance(fit_data, dict):
-            est = fit_data.get("estimates") or {}
-            fit_r2 = fit_data.get("r2", est.get("r2") if isinstance(est, dict) else None)
-            fit_n = fit_data.get("train_n", fit_data.get("n"))
+            fit_r2 = fit_data.get("oos_r2")
+            fit_n = fit_data.get("n_obs")
         dist_present = _data(accumulated.get(_DIST)) is not None
         delta_present = _data(accumulated.get(_DELTA)) is not None
         if not accumulated:
@@ -522,7 +517,7 @@ def build_data_check_block(accumulated: dict[str, Any]) -> str:
             f"  base: mean_ofi={base.get('mean_ofi')} mean_ad={base.get('mean_ad')} "
             f"n_pairs={base.get('n_pairs')} qualities={base.get('qualities') or []} "
             f"exit_gate={'OPEN' if base.get('base_complete') else 'CLOSED (earn join.n_pairs>0 first)'}",
-            f"  fit: status={fit_status} r2={fit_r2} n={fit_n}",
+            f"  fit: status={fit_status} oos_r2={fit_r2} n_obs={fit_n}",
             f"  distribution: {'present' if dist_present else 'absent'}; "
             f"delta: {'present' if delta_present else 'absent'}",
         ]

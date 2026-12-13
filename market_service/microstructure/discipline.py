@@ -10,8 +10,9 @@ from __future__ import annotations
 from typing import Any
 
 from .contracts import ForwardFit, ForwardObservation
+from .fitting_route_c import MIN_OOS_OBSERVATIONS, verified_oos_pairs
 
-DISCIPLINE_VERSION = "discipline-v2"
+DISCIPLINE_VERSION = "discipline-v3"
 DISCIPLINE_CHECKLIST = (
     "leakage", "estimation", "time_order", "horizon_separation",
     "regime_separation", "baseline_comparison", "cost_statement",
@@ -37,13 +38,13 @@ def discipline_audit(
     """Check the ten discipline locks; return verdict + stop/go memo skeleton."""
     checks: dict[str, dict[str, Any]] = {}
 
-    # leakage: spot-check that feature bytes do not embed forward values —
-    # structural pass when every pair carries per-horizon exclusion accounting
-    # (D3 no-lookahead test covers the shift property; here we check presence).
-    leak_ok = all(hasattr(p, "excluded") for p in forward_pairs) if forward_pairs else False
-    checks["leakage"] = {"pass": bool(leak_ok),
-                         "detail": f"{len(forward_pairs)} pairs with exclusion logs"
-                         if leak_ok else "missing exclusion accounting"}
+    # This checks the label boundary, not all possible sources of lookahead.
+    splits = {h: verified_oos_pairs(fit, forward_pairs) if h == fit.horizon_ms else None
+              for h, fit in fits.items()}
+    leak_ok = bool(splits) and all(splits.values())
+    checks["leakage"] = {"pass": leak_ok,
+                         "detail": "training label endpoints verified strictly before first OOS anchor"
+                         if leak_ok else "purged OOS population missing or unverifiable"}
 
     # estimation: every fit must at least be estimable with enough training
     # data before validation semantics apply at all.
@@ -54,14 +55,13 @@ def discipline_audit(
 
     # time_order: OOS skill must come from a held-out segment with enough
     # observations; a non-null field alone is not evidence of a valid split.
-    to_ok = bool(fits) and all(
-        f.oos_skill is not None and f.n_oos >= 30
-        and f.split_method == "time-ordered-70/30"
+    to_ok = leak_ok and all(
+        f.oos_skill is not None and f.n_oos >= MIN_OOS_OBSERVATIONS
         and f.validation_status == "validated"
         for f in fits.values()
     )
     checks["time_order"] = {"pass": bool(to_ok),
-                            "detail": "all fits carry validated time-ordered OOS evidence"
+                            "detail": "all fits carry validated, purged OOS evidence"
                             if to_ok else "OOS validation missing, thin, or not promoted"}
 
     checks["horizon_separation"] = {"pass": not pooled_horizons,
@@ -72,9 +72,9 @@ def discipline_audit(
                                    "detail": "regime-qualified or explicitly pooled"
                                    if regime_qualified else "unqualified mixing"}
 
-    base_ok = bool(fits) and all(bool(f.comparator) for f in fits.values())
+    base_ok = leak_ok and all(f.baseline_oos_r2 is not None for f in fits.values())
     checks["baseline_comparison"] = {"pass": bool(base_ok),
-                                     "detail": "univariate Cont comparator present on same split"
+                                     "detail": "univariate OFI comparator present on same purged split"
                                      if base_ok else "comparator missing"}
 
     checks["cost_statement"] = {"pass": cost_statement is not None and len(cost_statement) > 0,

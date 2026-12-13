@@ -1026,9 +1026,11 @@ def validate_final_turn(
                     )
             # Bucket coherence (coarse — rejects gross incoherence only).
             _fit_status = _fitA.get("status")
-            _has_dist = any(_distA.get(_k) is not None
-                            for _k in ("expected_delta", "p_ge_zero", "p_ge_theta"))
-            _fore_ok = isinstance(_acc_data(_a.get("calc.forward.forecast")), dict)
+            _has_dist = _num(_distA.get("expected_ticks")) is not None
+            _forecast_data = _acc_data(_a.get("calc.forward.forecast"))
+            _multivariate = _forecast_data.get("multivariate") if isinstance(_forecast_data, dict) else None
+            _fore_ok = (isinstance(_multivariate, dict)
+                        and _num(_multivariate.get("expected_ticks")) is not None)
             if _fit_status in ("insufficient", "refused") or not (_has_dist or _fore_ok):
                 for _hk in _keys:
                     _en = _probs.get(_hk) if isinstance(_probs.get(_hk), dict) else {}
@@ -1039,18 +1041,9 @@ def validate_final_turn(
                             "weigh low|medium until 2b truth exists"
                         )
                         break
-            else:
-                _pnode = _distA.get("p_ge_theta", _distA.get("p_ge_zero"))
-                _pv = _num(_pnode)
-                if _pv is not None:
-                    _h1en = str((_probs.get("H1") or {}).get("probability") or "").lower() \
-                        if isinstance(_probs.get("H1"), dict) else ""
-                    if _h1en == "high" and _pv < 0.55:
-                        missing.append(
-                            "hypothesis_probabilities.H1=high beside "
-                            f"distribution P={_pv:.3f} — high needs P≥0.55 or a "
-                            "named refused-tool finding carrying the choice"
-                        )
+            # The distribution's p_positive describes the latest input vector.
+            # It is not a probability for an arbitrary H1 or for the fixed
+            # mean-X test. Do not use it to rank the authored hypotheses.
             # Choice rule: chosen == argmax(rank, p); ties need tiebreak;
             # deviation needs a cited refusal finding on the ledger.
             _chosen = str(_probs.get("chosen") or "").strip()

@@ -9,9 +9,9 @@ format has a single source of truth.
 
 Doctrine (binding):
 
-- The composer RENDERS; it never authors. Every prose block is the agent's
-  own words verbatim. A block the agent left empty renders
-  ``missing (flagged)`` — the renderer never fills it.
+- The composer RENDERS; it never authors. Prose for new runs is admitted or
+  safely replaced by OUTPUT before freezing; historical re-renders do not
+  rejudge it. A block the frozen output left empty renders ``missing (flagged)``.
 - The composer's contract IS the compulsion list
   (``synthesize.check_authored_output`` hard tier): every hard-tier item
   appears as a block or as an explicit missing/refusal line. Structurally
@@ -34,6 +34,8 @@ foundation skeleton in, the prompt material out.
 from __future__ import annotations
 
 import json
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from market_service.runtime.contracts import run_record_of
@@ -80,6 +82,352 @@ NOT_APPLICABLE = "not applicable"
 
 _RULE = "=" * 70
 _DASH = "-" * 66
+
+
+# ---------------------------------------------------------------------------
+# OUTPUT admission policy for new runs, not part of the record renderer.
+# ---------------------------------------------------------------------------
+
+_PROSE_MAX_CLAIMS = 4
+_MODEL_SEPARATION = (
+    "Read the direct OFI impact, the depth-scaled diagnostic, and the forward "
+    "model as separate estimates, not as one combined prediction."
+)
+_SCENARIO_RATIONALES = {
+    "reachable": "The bound evaluation supports reachability at its evaluated horizon; this is not a guarantee.",
+    "not_reachable": "The bound evaluation does not support reachability at its evaluated horizon.",
+    "inconclusive": "The bound evaluation did not establish whether the target is reachable at its evaluated horizon.",
+    "unevaluable": "The tool refused the bound scenario evaluation, so there is no reachability result for that scope.",
+}
+_READING = "Value recorded for this citation in the current run."
+_REFUSAL = "Reason recorded for this tool refusal in the current run."
+_NUMERIC_LITERAL = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+
+def _number(value: Any) -> str | None:
+    """Allow finite numeric data as a literal, never arbitrary tool text."""
+    text = str(value)
+    if len(text) > 64 or not _NUMERIC_LITERAL.fullmatch(text):
+        return None
+    try:
+        return text if Decimal(text).is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _claim_rows(rows: list[dict[str, Any]]) -> dict[tuple[str, str], Any]:
+    facts = {}
+    for row in rows:
+        head, sep, field = str(row.get("path") or "").partition("→")
+        if sep:
+            field = field.strip().removeprefix("data.")
+            if field.startswith("data["):
+                field = field[4:]
+            facts.setdefault((head.strip(), field), row.get("value"))
+    return facts
+
+
+def primary_evidence_details(
+    rows: list[dict[str, Any]], *, horizon_ms: int | None,
+) -> list[dict[str, Any]]:
+    """Project the tape and model readings that must survive prose selection."""
+    from ..evidence import OOS_RECEIPT_FIELDS
+    facts = {row["path"]: row["value"] for row in rows if row.get("value") is not None}
+    horizon = horizon_ms if horizon_ms is not None else 5000
+    model_fields = (
+        "fit_id", "horizon_ms", "expected_ticks", "interval_lo_95", "interval_hi_95",
+        "probability_status", "probability_reason", "calibration.status", "calibration.reason",
+        "p_positive", "p_above_theta", "calibration_scope", "calibration.horizon_ms",
+    )
+    groups = (
+        ("tape coverage", "calc.forward.join", (
+            ("replay_cutoff_ts_ms", "replay cutoff (Unix ms)"),
+            ("coverage.first_event_ts_ms", "first event (Unix ms)"),
+            ("coverage.last_event_ts_ms", "last event (Unix ms)"),
+            ("n_pairs", "forward observation rows (all horizons)"),
+            (f"labeled_by_horizon.ms_{horizon}", f"labels at {horizon} ms"),
+            (f"exclusion_log.excluded_{horizon}", f"excluded labels at {horizon} ms"),
+            ("exclusion_log.excluded_total", "excluded labels across all horizons"),
+        )),
+        ("signed order-flow imbalance", "calc.ofi.intervals", (("[0].ofi", "first replay interval OFI"),)),
+        ("depth", "calc.depth.average", (("mean_ad", "mean best-quote depth"), ("n_intervals", "intervals"))),
+        ("direct price-impact diagnostic", "calc.price.delta", (
+            ("route_a_direct.delta_ticks", "price-impact change (ticks)"),
+            ("route_a_direct.delta_quote", "price-impact change (quote units)"),
+            ("refusal", "refusal"),
+        )),
+        ("one-sided test of positive mean move at mean X", "calc.hypothesis.test", (
+            ("p_value", "p-value"), ("effect", "estimated effect (ticks)"),
+            ("n", "observations"), ("refusal", "refusal"),
+        )),
+        ("discipline audit", "calc.discipline.audit", (
+            ("verdict", "verdict"), ("checks.leakage.pass", "label boundary verified"),
+            ("checks.leakage.detail", "label boundary audit"), ("refusal", "refusal"),
+        )),
+        ("forward fit", "calc.forward.fit", tuple((field, field.replace("_", " ")) for field in (
+            "fit_id", "horizon_ms", "status", "n_obs", *OOS_RECEIPT_FIELDS,
+            "oos_r2", "baseline_oos_r2", "oos_skill", "bridge.source_horizon_ms", "bridge.source_oos.fit_id", "refusal",
+        ))),
+        ("forward distribution", "calc.forward.distribution", tuple(
+            (field, field.replace("_", " ")) for field in (*model_fields, "refusal")
+        )),
+        ("multivariate forecast", "calc.forward.forecast", (
+            ("validation_state", "validation state"), ("generated_at_ms", "generated at (Unix ms)"),
+            ("diagnostics.oos_r2", "oos r2"), ("diagnostics.baseline_oos_r2", "baseline oos r2"),
+            ("refusal", "refusal"),
+            *((f"multivariate.{field}", field.replace("_", " ")) for field in model_fields),
+        )),
+    )
+    blocks = []
+    for name, tool, fields in groups:
+        readings = []
+        for field, label in fields:
+            path = f"{tool} → {field}"
+            if path in facts:
+                readings.append({"path": path, "label": label, "value": facts[path]})
+        if readings:
+            blocks.append({"name": name, "readings": readings})
+    return blocks
+
+
+def build_prose_catalog(
+    rows: list[dict[str, Any]], *, gate_status: str,
+    scenario_applicable: bool, scenario_verdict: Any, scenario_refused: bool,
+    comparison: dict[str, Any], horizon_ms: int | None = None,
+    engine_verdict: str,
+) -> tuple[dict[str, dict[str, str]], str | None]:
+    """Compile a closed language from the primary evidence projection.
+
+    Claims are whole sentences with typed, role-specific slots. An author can
+    select/order observations, but cannot add negations, numbers, citations,
+    or inferences by smuggling extra clauses into a purported paraphrase.
+    """
+    facts = _claim_rows(rows)
+
+    def number(head: str, *fields: str) -> str | None:
+        return next((text for field in fields
+                     if (text := _number(facts.get((head, field)))) is not None), None)
+
+    summary: dict[str, str] = {}
+    limitations = {
+        "no_proof": "These readings do not, by themselves, establish the authored hypothesis.",
+        "scope": "The observations describe this run's instrument, venue and observed window.",
+    }
+    scenario_rationale = None
+    if scenario_applicable and isinstance(scenario_verdict, str):
+        if (scenario_verdict == "unevaluable") == scenario_refused:
+            scenario_rationale = _SCENARIO_RATIONALES.get(scenario_verdict)
+    if scenario_rationale:
+        summary["scenario"] = scenario_rationale
+    elif scenario_applicable:
+        limitations["scenario_unestablished"] = "No validated reachability verdict is available for the bound scenario."
+
+    distribution = "calc.forward.distribution"
+    forecast = "calc.forward.forecast"
+    fit = "calc.forward.fit"
+    horizon = number(distribution, "horizon_ms")
+    point = number(distribution, "expected_ticks", "expected_delta")
+    lo = number(distribution, "interval_lo_95", "pi_95_lo")
+    hi = number(distribution, "interval_hi_95", "pi_95_hi")
+    source = "forward distribution"
+    if point is None and (lo is None or hi is None):
+        horizon = number(forecast, "multivariate.horizon_ms", "horizon_ms", "forward_target.horizon_ms")
+        point = number(forecast, "multivariate.expected_ticks", "multivariate.expected_delta", "forward_target.y_pred")
+        lo = number(forecast, "multivariate.interval_lo_95", "multivariate.pi_95_lo")
+        hi = number(forecast, "multivariate.interval_hi_95", "multivariate.pi_95_hi")
+        source = "multivariate forecast"
+    if point is not None or (lo is not None and hi is not None):
+        forecast_fields = []
+        if point is not None:
+            forecast_fields.append(f"an estimated change of {point} ticks")
+        if lo is not None and hi is not None:
+            forecast_fields.append(f"a 95% prediction interval of {lo} to {hi} ticks")
+        at_horizon = f"{horizon} ms " if horizon is not None else ""
+        summary["forecast"] = f"The {at_horizon}{source} gives " + " and ".join(forecast_fields) + "."
+
+    status = facts.get((fit, "status"))
+    skill = number(fit, "oos_skill")
+    fit_r2 = number(fit, "oos_r2")
+    baseline_r2 = number(fit, "baseline_oos_r2")
+    fit_mae = number(fit, "oos_mae")
+    baseline_mae = number(fit, "baseline_oos_mae")
+    fit_fields = []
+    if status in ("insufficient", "provisional", "validated"):
+        fit_fields.append(f"status {status}")
+    if fit_r2 is not None and baseline_r2 is not None:
+        fit_fields.append(f"out-of-sample R² {fit_r2} versus baseline {baseline_r2}")
+    if fit_mae is not None and baseline_mae is not None:
+        fit_fields.append(f"out-of-sample mean absolute error {fit_mae} versus baseline {baseline_mae}")
+    bridge_source = number(fit, "bridge.source_horizon_ms")
+    if bridge_source is not None:
+        fit_fields.append(f"a projection from {bridge_source} ms with no native holdout at the requested horizon")
+        if skill is not None:
+            fit_fields.append(f"assumption-scaled source skill {skill}, not measured long-horizon skill")
+    elif skill is not None:
+        fit_fields.append(f"out-of-sample skill {skill}")
+    if fit_fields:
+        n_obs, n_oos = number(fit, "n_obs"), number(fit, "n_oos")
+        if n_obs is not None:
+            fit_fields.append(f"{n_obs} {'source ' if bridge_source is not None else ''}fit observations")
+        if n_oos is not None and bridge_source is None:
+            fit_fields.append(f"{n_oos} out-of-sample observations")
+        fit_horizon = number(fit, "horizon_ms")
+        at_horizon = f"{fit_horizon} ms " if fit_horizon is not None else ""
+        purged = number(fit, "n_train_purged")
+        if purged is not None and bridge_source is None:
+            fit_fields.append(f"{purged} training labels purged at the holdout boundary")
+        summary["fit"] = f"The {at_horizon}forward fit reports " + "; ".join(fit_fields) + "."
+
+    tape_fields = []
+    depth = number("calc.depth.average", "mean_ad")
+    intervals = number("calc.depth.average", "n_intervals")
+    join = "calc.forward.join"
+    pairs = number(join, "n_pairs")
+    paired_horizon = horizon_ms if horizon_ms is not None else 5000
+    labeled = number(join, f"labeled_by_horizon.ms_{paired_horizon}")
+    coverage_start = number(join, "coverage.first_event_ts_ms")
+    coverage_end = number(join, "coverage.last_event_ts_ms")
+    flow = number("calc.ofi.intervals", "[0].ofi", "ofi")
+    if depth is not None:
+        tape_fields.append(f"mean depth {depth}")
+    if intervals is not None:
+        tape_fields.append(f"{intervals} intervals in the depth output")
+    if pairs is not None:
+        tape_fields.append(f"{pairs} forward-join pairs")
+    if labeled is not None:
+        tape_fields.append(f"{labeled} pairs labeled at {paired_horizon} ms")
+    if coverage_start is not None and coverage_end is not None:
+        tape_fields.append(f"joined tape coverage from {coverage_start} to {coverage_end} (Unix ms)")
+    if flow is not None:
+        tape_fields.append(f"OFI {flow} for the first reported interval")
+    if tape_fields:
+        summary["tape"] = "The tape readings include " + "; ".join(tape_fields) + "."
+
+    probability_statuses = [facts.get((forecast, "multivariate.probability_status")),
+                            facts.get((distribution, "probability_status"))]
+    if "refused" in probability_statuses:
+        limitations["probabilities_refused"] = (
+            "A forward output refused probabilities; its point and interval estimates are not calibrated odds."
+        )
+    if comparison.get("status") == "observed":
+        counts = [_number(comparison.get(key)) for key in
+                  ("eligible_impulses", "continuation_like", "absorption_like", "mixed_or_neither")]
+        if None not in counts:
+            total, continuation, absorption, mixed = counts
+            summary["comparison"] = (f"Among {total} eligible impulses, {continuation} were continuation-like, "
+                                     f"{absorption} absorption-like, and {mixed} mixed or neither.")
+            limitations["comparison_descriptive"] = "The comparison describes quote patterns, not their causes."
+    elif comparison.get("status") == "not_tested":
+        limitations["comparison_not_tested"] = "This run did not establish a usable continuation-versus-absorption comparison."
+
+    qualifier = (f"The data gate is {gate_status}. " if gate_status in
+                 ("validated", "provisional", "insufficient") else "")
+    summary["gate"] = qualifier + (
+        "The recorded evidence does not establish the authored hypothesis; the engine verdict is inconclusive."
+        if engine_verdict == "inconclusive" else
+        "The gate data records the engine verdict separately from the authored choice and its supporting evidence."
+    )
+    return {"summary_claims": summary, "limitation_claims": limitations}, scenario_rationale
+
+
+def _select_claims(selection: Any, allowed: dict[str, str]) -> list[str] | None:
+    if (not isinstance(selection, list) or not 1 <= len(selection) <= _PROSE_MAX_CLAIMS
+            or any(not isinstance(key, str) or key not in allowed for key in selection)
+            or len(set(selection)) != len(selection)):
+        return None
+    return [allowed[key] for key in selection]
+
+
+def _match_summary(text: Any, allowed: dict[str, str]) -> list[str] | None:
+    """Legacy prose is admissible only as a literal composition of claims."""
+    if not isinstance(text, str):
+        return None
+    rest = text.strip()
+    chosen: list[str] = []
+    # Identical text rendered by the fallback may include its required gate
+    # sentence in addition to the author's maximum number of selections.
+    for _ in range(_PROSE_MAX_CLAIMS + 1):
+        for sentence in allowed.values():
+            if sentence not in chosen and (rest == sentence or rest.startswith(sentence + " ")):
+                chosen.append(sentence)
+                if rest == sentence:
+                    return (chosen if len(chosen) <= _PROSE_MAX_CLAIMS
+                            or allowed["gate"] in chosen else None)
+                rest = rest[len(sentence) + 1:]
+                break
+        else:
+            return None
+    return None
+
+
+def ground_final_prose(
+    interpretation: dict[str, Any], catalog: dict[str, dict[str, str]], *,
+    scenario_rationale: str | None, rewrite: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Gate the foundation and any later rewrite with the same closed policy.
+
+    First call (no rewrite) returns the checked foundation. Safe fallback is
+    compiled from approved IDs by the very same renderer as model selection.
+    The second call keeps that checked foundation on rejected rewrite fields.
+    Rejections report field names only, never re-emit suspect prose.
+    """
+    result = dict(interpretation)
+    source = interpretation if rewrite is None else rewrite
+    misses = []
+    summaries, limitations = catalog["summary_claims"], catalog["limitation_claims"]
+
+    def supplied(value: Any) -> bool:
+        return value is not None and (bool(value.strip()) if isinstance(value, str) else value != [])
+
+    for field in ("summary", "limitations"):
+        key, allowed = ("summary_claims", summaries) if field == "summary" else ("limitation_claims", limitations)
+        raw, selection = source.get(field), source.get(key)
+        present = supplied(raw) or supplied(selection)
+        if supplied(selection):
+            approved = None if supplied(raw) else _select_claims(selection, allowed)
+        elif field == "summary":
+            approved = _match_summary(raw, allowed)
+        else:
+            approved = (raw if isinstance(raw, list) and 1 <= len(raw) <= _PROSE_MAX_CLAIMS
+                        and all(isinstance(item, str) and item in allowed.values() for item in raw)
+                        else None)
+        if approved is None and present:
+            misses.append(field)
+        if approved is None and rewrite is None:
+            ids = (([claim for claim in summaries if claim != "gate"][:_PROSE_MAX_CLAIMS] or ["gate"])
+                   if field == "summary" else list(limitations)[-_PROSE_MAX_CLAIMS:])
+            approved = _select_claims(ids, allowed)
+        if field == "summary" and approved is not None:
+            gate = summaries["gate"]
+            if gate not in approved:
+                approved = [*approved, gate]
+            result[field] = " ".join(approved)
+        elif approved is not None or rewrite is None:
+            result[field] = approved
+
+    if supplied(source.get("model_separation")) and source["model_separation"] != _MODEL_SEPARATION:
+        misses.append("model_separation")
+    result["model_separation"] = _MODEL_SEPARATION
+    scenario = interpretation.get("scenario")
+    frozen_rationale = scenario.get("rationale") if isinstance(scenario, dict) else None
+    raw_rationale = frozen_rationale if rewrite is None else source.get("scenario_rationale")
+    if supplied(raw_rationale) and raw_rationale != scenario_rationale:
+        misses.append("scenario_rationale")
+    if isinstance(scenario, dict):
+        result["scenario"] = {**scenario, "rationale": scenario_rationale}
+
+    if isinstance(interpretation.get("evidence"), list):
+        # A correct value is not proof that the author's description of that
+        # value is correct. Preserve the path/value, not unbounded semantics.
+        result["evidence"] = []
+        for row in interpretation["evidence"]:
+            if not isinstance(row, dict):
+                continue
+            reading = _REFUSAL if refusal_tool(row.get("path")) else _READING
+            if row.get("interpretation") != reading and "evidence.interpretation" not in misses:
+                misses.append("evidence.interpretation")
+            result["evidence"].append({**row, "interpretation": reading})
+    return result, misses
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +622,10 @@ def answer_inputs_from_record(
         "refusals": refusals,
         "confidence": _text(interp.get("confidence")),
     }
+    if isinstance(interp.get("comparison"), dict) and interp["comparison"]:
+        gate_data["comparison"] = interp["comparison"]
+    if isinstance(interp.get("primary_evidence_details"), list) and interp["primary_evidence_details"]:
+        gate_data["primary_evidence_details"] = interp["primary_evidence_details"]
     conformance = {
         "hard_misses": [str(m) for m in (conformance_record.get("hard_misses") or [])],
         "conflicts": [str(c) for c in (conformance_record.get("conflicts") or [])],
@@ -363,6 +715,8 @@ def answer_material_from_skeleton(
                           if isinstance(interp.get("limitations"), list) else []),
         "model_separation": _text(interp.get("model_separation")),
         "calculations": _bounded(skeleton.get("calculations"), 4_000),
+        "prose_catalog": skeleton.get("prose_catalog"),
+        "comparison": interp.get("comparison"),
         "assembly_trail": [str(d) for d in (skeleton.get("dropped") or [])][:12],
         # Engine findings the model MUST reword into limitations (the
         # answer-turn prompt directs this explicitly) — plus the composer
@@ -598,6 +952,9 @@ def compose_answer_structured(
             "refusals": [dict(r) for r in (gate.get("refusals") or [])
                          if isinstance(r, dict)],
             "confidence": confidence,
+            **({"comparison": dict(gate["comparison"])} if gate.get("comparison") else {}),
+            **({"primary_evidence_details": gate["primary_evidence_details"]}
+               if gate.get("primary_evidence_details") else {}),
         },
         "conformance": {
             "hard_misses": hard_misses,
@@ -732,6 +1089,35 @@ def render_answer(structured: dict[str, Any]) -> str:
         lines.append("--- delta (required by directive targets/invalidations) ---")
         _citations_block(gate["delta"].get("cited") or [],
                          gate["delta"].get("note"), lines)
+        lines.append("")
+    for block in gate.get("primary_evidence_details") or []:
+        lines.append(f"--- {block['name']} ---")
+        for reading in block["readings"]:
+            value = " ".join(str(reading["value"]).splitlines())
+            lines.append(f"{reading['label']}: {value}")
+        lines.append("")
+    comparison = gate.get("comparison")
+    if isinstance(comparison, dict):
+        lines.append("--- continuation vs absorption ---")
+        lines.append(f"status: {comparison.get('status') or MISSING}")
+        if comparison.get("horizon_ms") is not None:
+            lines.append(f"horizon: {comparison['horizon_ms']} ms")
+        if comparison.get("status") == "observed":
+            for label, key in (("eligible impulses", "eligible_impulses"),
+                               ("continuation-like", "continuation_like"),
+                               ("absorption-like", "absorption_like"),
+                               ("mixed or neither", "mixed_or_neither"),
+                               ("excluded impulses", "excluded_impulses")):
+                if comparison.get(key) is not None:
+                    lines.append(f"{label}: {comparison[key]}")
+            lines.append("These are descriptive quote patterns, not causal proof.")
+        elif comparison.get("eligible_impulses") is not None:
+            lines.append(f"eligible impulses: {comparison['eligible_impulses']}")
+        if comparison.get("reason"):
+            lines.append(f"note: {comparison['reason']}")
+        lines.append("Next observation: on non-overlapping OFI impulses, check whether visible depth "
+                     "replenishes without persistent repricing or the midquote continues in the "
+                     "impulse direction at the same horizon.")
         lines.append("")
     lines.append("--- refusals ---")
     refusals = gate.get("refusals") or []

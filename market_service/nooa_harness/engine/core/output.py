@@ -10,6 +10,8 @@ from typing import Any
 from market_service.runtime.contracts import CanonicalOutput, normalize_confidence, validate_adjudication
 from . import context
 from ..config import LOOP_PASS_BUDGET, SUMMARY_MIN_CHARS
+from ..controller import ScenarioEvalStatus
+from ..evidence import comparison_horizon, comparison_status, evidence_rows
 from ..fsm import GovernanceEvent, GovernanceEventKind
 from ..kb import build_task_workflow, chain_status
 from ..schemas import coerce_turn, extract_narration_turn
@@ -24,6 +26,7 @@ def build_output_frame(
     *, accumulated: dict[str, Any], deterministic_state: dict[str, Any],
     verdict_choice: str | None, delta_required: bool,
     verdict_probabilities: dict[str, Any] | None = None,
+    refusals: dict[str, str] | None = None, horizon_ms: int | None = None,
 ) -> dict[str, Any]:
     """Base-level instantiation of the deterministic frame (pure, zero-LLM).
 
@@ -49,6 +52,7 @@ def build_output_frame(
         for k, v in (deterministic_state or {}).items() if v is None)
     return {
         "citable_heads": citable,
+        "primary_evidence": evidence_rows(accumulated, refusals=refusals, horizon_ms=horizon_ms),
         "state_keys": state_keys,
         "vectors": vectors,
         "known_nulls": known_nulls,
@@ -113,18 +117,20 @@ def _assemble_authored(
         return {**composed, "evidence": []}, ["<evidence assembly failed>"]
 
 
-def _prepare_authored(turn, frame, accumulated, *, controller):
+def _prepare_authored(turn, frame, accumulated, *, controller, deterministic_state=None):
     """Assemble facts, then omit unpersistable fields without inventing content."""
     from decimal import Decimal, InvalidOperation
 
-    from ..predicates import refusal_tool, resolve_basis_path
+    from ..predicates import finite_decimals_equal, refusal_tool, resolve_basis_path
 
     candidate, trail = _assemble_authored(turn, frame, accumulated)
     shape_misses = []
-    for field in ("summary", "model_separation"):
-        if candidate.get(field) is not None and not isinstance(candidate[field], str):
-            candidate[field] = None
-            shape_misses.append(f"{field} must be a string")
+    if candidate.get("summary") is not None and not isinstance(candidate["summary"], str):
+        candidate["summary"] = None
+        shape_misses.append("summary must be a string")
+    # model_separation is compiled from checked, engine-owned wording at
+    # freeze. A model draft cannot contribute to this field, so its shape
+    # cannot make the shipped answer nonconforming.
     if candidate.get("confidence") is not None:
         candidate["confidence"] = normalize_confidence(candidate["confidence"])
         if candidate["confidence"] is None:
@@ -145,9 +151,13 @@ def _prepare_authored(turn, frame, accumulated, *, controller):
     if isinstance(evidence, list):
         candidate["evidence"] = []
         refusals = controller.recorded_tool_refusals()
+        state = dict(deterministic_state or {})
+        plan_directive = (state.get("plan") or {}).get("directive")
+        if plan_directive is not None:
+            state["task_directive"] = plan_directive
         for citation in evidence:
-            path = str(citation.get("path") or "")
-            head = path.partition("→")[0].strip()
+            path = str(citation.get("path") or "").strip()
+            head, arrow, field = (part.strip() for part in path.partition("→"))
             if refusal_tool(path):
                 if head not in refusals:
                     trail.append(path)
@@ -158,20 +168,33 @@ def _prepare_authored(turn, frame, accumulated, *, controller):
                 if citation.get("value") != refusals[head]:
                     trail.append(f"corrected:{path}")
                     citation = {**citation, "value": refusals[head]}
-            elif head in accumulated or head == "calc.price.delta":
-                # A plausible current tool name is not evidence. Match both
-                # numeric and textual readings to an actual payload field.
+            else:
+                # A citable namespace is not itself a backed reading. The
+                # final surface needs an exact scalar: unbound ledger/digest
+                # shorthands can steer composition but cannot assert values.
+                if path.startswith("deterministic_state.") and "→" not in path:
+                    _, _, truth = resolve_basis_path(
+                        "deterministic_state → " + path.removeprefix("deterministic_state."),
+                        {"deterministic_state": state},
+                    )
+                else:
+                    _, _, truth = resolve_basis_path(path, accumulated)
+                if not isinstance(truth, (str, bool, int, float, Decimal)):
+                    trail.append(path)
+                    continue
                 try:
-                    numeric = Decimal(str(citation.get("value")))
+                    numeric = Decimal(str(truth))
                 except InvalidOperation:
                     numeric = None
-                if ((numeric is not None and not numeric.is_finite())
-                        or resolve_basis_path(path, accumulated)[1] is None):
+                if numeric is not None and not numeric.is_finite():
                     trail.append(path)
-                    # The dropped citation is recorded. The ground gate
-                    # decides whether the remaining evidence still answers
-                    # the directive and can stand on its own.
                     continue
+                reported = citation.get("value")
+                equivalent = (reported == truth and isinstance(reported, bool) == isinstance(truth, bool))
+                if not equivalent and not finite_decimals_equal(reported, truth):
+                    trail.append(f"corrected:{path}")
+                    citation = {**citation, "value": truth}
+            citation = {**citation, "path": f"{head} → {field}" if arrow else path}
             reading = citation.get("interpretation")
             if not isinstance(reading, str) or not reading.strip():
                 trail.append(str(citation.get("path") or "<empty>"))
@@ -182,6 +205,11 @@ def _prepare_authored(turn, frame, accumulated, *, controller):
         candidate["evidence"] = []
         shape_misses.append("evidence must be a list of citations")
     return candidate, trail, list(dict.fromkeys(shape_misses))
+
+
+def _assembly_marker(path: str) -> str:
+    """Keep rejected author-controlled paths on one audit line, never in prose."""
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in path[:300])
 
 
 def _hypothesis_verdict(
@@ -314,13 +342,20 @@ async def run_output(
             verdict_probabilities = _pl.get("probabilities")
             break
     _plan = getattr(st, "task_plan", None) or {}
+    refusals = controller.recorded_tool_refusals()
+    horizon_ms = _plan.get("forecast_horizon_ms") or controller.cadence_value("horizon_ms")
     frame = build_output_frame(
         accumulated=accumulated_tool_results,
         deterministic_state=deterministic_state,
         verdict_choice=verdict_choice,
         verdict_probabilities=verdict_probabilities,
         delta_required=bool(_plan.get("targets") or _plan.get("invalidations")),
+        refusals=refusals, horizon_ms=horizon_ms,
     )
+    comparison = comparison_status(task, accumulated_tool_results,
+                                   horizon_ms=comparison_horizon(_plan), refusals=refusals)
+    if comparison:
+        frame["comparison"] = comparison
     frame_block = render_frame_block(frame)
     authored: dict[str, Any] | None = None
     memory_block = ""
@@ -345,11 +380,12 @@ async def run_output(
         # ASSEMBLE (deterministic fact-check) + GROUND (relaxed hard gate)
         # on the object that will SHIP — the agent's authentic output.
         from .synthesize import check_authored_output
-        from ..controller import ScenarioEvalStatus
 
         def prepare(turn):
             candidate, trail, shape_misses = _prepare_authored(
-                turn, frame, accumulated_tool_results, controller=controller)
+                turn, frame, accumulated_tool_results, controller=controller,
+                deterministic_state=deterministic_state)
+            trail = [_assembly_marker(marker) for marker in trail]
             for marker in trail:
                 record_finding(
                     deterministic_state, "assembly_dropped", marker,
@@ -473,7 +509,15 @@ async def run_output(
             "model_separation": parsed_1.get("model_separation"),
         }
         parsed_final = parsed_1
+    if not authored_shipped and interpretation.get("evidence") is not None:
+        prepared, _, _ = _prepare_authored(
+            interpretation, frame, accumulated_tool_results, controller=controller,
+            deterministic_state=deterministic_state,
+        )
+        interpretation["evidence"] = prepared.get("evidence")
     interpretation["confidence"] = normalize_confidence(interpretation.get("confidence"))
+    if comparison:
+        interpretation["comparison"] = comparison
     # Use the accepted scenario facts; derive and answer may only supply prose.
     staged_scenario = staged_final.get("scenario")
     if scenario is not None and isinstance(staged_scenario, dict):
@@ -553,26 +597,38 @@ async def run_output(
             "output reached without a validated final",
         ), {"llm_calls": llm_calls, "terminal": terminal}
 
-    # --- ANSWER VERBALIZATION (canonical completion) ---
-    # The loop completes with the ANSWER, built ON the deterministic
-    # foundation above: the agent verbalizes its prose in light of the gate
-    # verdict it can now see. Reword, never re-decide — only prose fields
-    # are accepted (summary, scenario_rationale, model_separation,
-    # limitations, confidence); every gate-data side stays frozen as
-    # founded. Empty prose keeps the foundation's words (field-level keep,
-    # never a fill); transport/parse failure falls back to the foundation
-    # render, flagged in conformance. Governed inside the ARCHITECTURE pass
-    # accounting (no new sub-loop); the fourth output pass funds this turn.
+    # --- GROUND FINAL PROSE (before canonical freeze) ---
+    # First check the fallback itself: a transport failure must not resurrect
+    # a claim from DERIVE (or the staged final) that lost its backing at
+    # ASSEMBLE. The final author may select/order approved observations and
+    # caveats without mutating any of the frozen gate data.
+    from .answer import (
+        answer_material_from_skeleton, build_prose_catalog, ground_final_prose, primary_evidence_details,
+    )
+
+    details = primary_evidence_details(frame["primary_evidence"], horizon_ms=horizon_ms)
+    if details:
+        interpretation["primary_evidence_details"] = details
+    scenario_state = controller.scenario_state()
+    accepted_scenario = interpretation.get("scenario") or {}
+    catalog, scenario_rationale = build_prose_catalog(
+        frame["primary_evidence"], gate_status=gate_status,
+        scenario_applicable=scenario is not None,
+        scenario_verdict=(accepted_scenario.get("verdict")
+                          if scenario_state is not ScenarioEvalStatus.NOT_CALLED else None),
+        scenario_refused=scenario_state is ScenarioEvalStatus.REFUSED,
+        comparison=comparison, horizon_ms=horizon_ms, engine_verdict=hypothesis_verdict,
+    )
+    interpretation, foundation_replaced = ground_final_prose(
+        interpretation, catalog, scenario_rationale=scenario_rationale)
     answer_fallback: str | None = None
+    rewrite_rejected: list[str] = []
     if authored_shipped:
-        from .answer import answer_material_from_skeleton
-        from .synthesize import OUTPUT_SUMMARY_FLOOR, _one_call
+        from .synthesize import _one_call
         from ..kb import compose_answer_prompt
         from ..projections import engine_finding_vectors
-        # Engine findings attach to the skeleton BEFORE the answer turn:
-        # the model rewords them into limitations (directed by the
-        # answer-turn prompt), and the composer renders them verbatim, so
-        # recorded doubt can never silently drop out of the answer.
+        # Engine findings attach before the choice of checked prose. The
+        # composer renders the recorded findings independently of that choice.
         _engine_vectors = engine_finding_vectors(deterministic_state or {})
         _dropped_trail = [str(d) for d in list(_dropped)]
         for _d in _dropped_trail:
@@ -587,6 +643,7 @@ async def run_output(
             "interpretation": interpretation,
             "hypothesis": hypothesis,
             "calculations": calculations,
+            "prose_catalog": catalog,
             "dropped": list(_dropped),
             "engine_findings": _engine_vectors,
             "conformance": {
@@ -600,7 +657,7 @@ async def run_output(
         try:
             _material = answer_material_from_skeleton(_skeleton)
         except Exception:
-            log.exception("answer material build failed; foundation render ships")
+            log.exception("answer material build failed; checked fallback ships")
         if _material is None:
             answer_fallback = "no answer material (no authored ship)"
         else:
@@ -616,8 +673,10 @@ async def run_output(
                     "answer turn unrun (pass budget spent or transport failure)")
             else:
                 try:
-                    verbal = coerce_turn(extract_narration_turn(raw_answer, fields={
-                         "summary", "scenario_rationale", "model_separation", "limitations"})[0])
+                    verbal = extract_narration_turn(raw_answer, fields={
+                        "summary_claims", "limitation_claims", "summary", "scenario_rationale",
+                        "model_separation", "limitations",
+                    })[0]
                 except Exception:
                     verbal = None
                 if not isinstance(verbal, dict):
@@ -626,22 +685,16 @@ async def run_output(
                     if verbal.pop("tool_calls", None):
                         log.warning(
                             "answer turn: tool_calls dropped (non-agentic)")
-                    _new_summary = verbal.get("summary")
-                    if isinstance(_new_summary, str) and _new_summary.strip():
-                        if len(_new_summary.strip()) >= OUTPUT_SUMMARY_FLOOR:
-                            interpretation["summary"] = _new_summary
-                        else:
-                            answer_fallback = "answer summary below floor; kept foundation summary"
-                    _new_separation = verbal.get("model_separation")
-                    if (isinstance(_new_separation, str)
-                            and _new_separation.strip()):
-                        interpretation["model_separation"] = _new_separation
-                    _new_limitations = verbal.get("limitations")
-                    if isinstance(_new_limitations, list):
-                        _kept_limits = [item for item in _new_limitations
-                                        if isinstance(item, str) and item.strip()]
-                        if _kept_limits:
-                            interpretation["limitations"] = _kept_limits
+                    interpretation, rewrite_rejected = ground_final_prose(
+                        interpretation, catalog, scenario_rationale=scenario_rationale,
+                        rewrite=verbal,
+                    )
+                    if rewrite_rejected:
+                        answer_fallback = ("answer prose not grounded; kept checked "
+                                           + ", ".join(rewrite_rejected))
+                    elif ("summary" in foundation_replaced and not verbal.get("summary_claims")
+                          and not str(verbal.get("summary") or "").strip()):
+                        answer_fallback = "authored summary not grounded; kept checked fallback"
     # The verbalization spent the fourth output pass: re-sync the handoff
     # counters so the cycle meta reports what the loop actually spent.
     llm_calls = st.llm_calls
@@ -660,7 +713,9 @@ async def run_output(
             "verbalized" if answer_fallback is None
             else f"fallback: {answer_fallback}",
             detail={"answer_fallback": answer_fallback,
-                    "verbalized": answer_fallback is None},
+                    "verbalized": answer_fallback is None,
+                    "foundation_prose_replaced": foundation_replaced,
+                    "answer_prose_rejected": rewrite_rejected},
             segment=getattr(ctx, "task_id", None))
 
     # The composition call above opened ARCHITECTURE, inside whose
@@ -825,6 +880,10 @@ async def run_output(
     if isinstance(final_validation, dict):
         final_validation = dict(final_validation)
         final_validation["delivered"] = delivery_ok
+        final_validation["prose_grounding"] = {
+            "foundation_replaced": foundation_replaced,
+            "answer_rejected": rewrite_rejected,
+        }
         if authored_shipped:
             final_validation["answer_turn"] = (
                 "verbalized" if answer_fallback is None

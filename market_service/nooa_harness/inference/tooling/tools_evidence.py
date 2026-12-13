@@ -5,10 +5,14 @@ from typing import Any
 
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 from market_service.microstructure.horizon_bridge import LONG_HORIZONS_MS
-from .replay_adapter import _forward_replay_inputs, _read_tape_payloads
+from .replay_adapter import (
+    DEFAULT_MAX_EVENT_GAP_MS, _degraded_spans, _forward_replay_inputs, _read_windowed_events,
+    _with_replay_cutoff,
+)
 from .tick_guard import _frozen_tick
 from .tools_forward import dispatch_calc_forward_fit
 
+@_with_replay_cutoff
 async def dispatch_calc_hypothesis_test(
     store: RedisRuntimeStore, symbol: str, venue: str, *, hypothesis_id: str,
     horizon_ms: int = 5_000, m_tests: int = 1, window_minutes: int = 30,
@@ -62,22 +66,49 @@ async def dispatch_calc_hypothesis_test(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+_HORIZON_NOT_REQUESTED = object()
+
+
+@_with_replay_cutoff
 async def dispatch_calc_events(
     store: RedisRuntimeStore, symbol: str, venue: str, *, kind: str,
     window_minutes: int = 30, postgres: Any | None = None,
+    horizon_ms: Any = _HORIZON_NOT_REQUESTED,
 ) -> tuple[Any, dict[str, Any]]:
-    """Tools: calc.events.absorption / calc.events.walls — typed detectors."""
-    import market_service.microstructure as fm
+    """Typed detectors, with optional horizon-bound quote comparison for absorption."""
     from market_service.microstructure.events import detect_absorption, detect_walls, replay_agreement
     cap = CAPABILITIES[f"calc.events.{kind}"]
     scope = {"symbol": symbol.upper(), "venue": venue, "kind": kind}
     try:
         cap.validate_scope(symbol, venue)
-        payloads = await _read_tape_payloads(store, symbol, venue, postgres=postgres)
-        events, _ = fm.replay_events_from_payloads(payloads)
-        window_ms = window_minutes * 60_000
-        end_ts = events[-1].current.exchange_ts_ms if events else 0
-        windowed = [e for e in events if e.current.exchange_ts_ms >= end_ts - window_ms] if events else []
+        _, windowed, _, _, _ = await _read_windowed_events(
+            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        )
+        if kind == "absorption" and horizon_ms is not _HORIZON_NOT_REQUESTED:
+            from market_service.microstructure.flow_comparison import (
+                COMPARISON_VERSION, compare_flow_responses,
+            )
+            from market_service.runtime.horizons import NATIVE_HORIZON_ORDER
+
+            try:
+                requested = (int(horizon_ms) if not isinstance(horizon_ms, bool)
+                             and isinstance(horizon_ms, (str, int)) else None)
+            except ValueError:
+                requested = None
+            if requested is None:
+                comparison = {"version": COMPARISON_VERSION, "status": "not_tested",
+                              "horizon_ms": None, "reason": "horizon_ms must be an integer"}
+            else:
+                spans = (await _degraded_spans(
+                    store, symbol, venue, windowed=windowed,
+                    max_event_gap_ms=DEFAULT_MAX_EVENT_GAP_MS, postgres=postgres,
+                ) if windowed and requested in NATIVE_HORIZON_ORDER else None)
+                comparison = compare_flow_responses(windowed, horizon_ms=requested,
+                                                    degraded_spans=spans)
+            scope["horizon_ms"] = requested
+            return {"comparison": comparison}, capability_log_entry(
+                cap.name, scope, "ok", detail={"comparison_status": comparison["status"]},
+            )
         if kind == "absorption":
             found, log = detect_absorption(windowed, symbol=symbol, venue=venue)
         else:
@@ -91,6 +122,7 @@ async def dispatch_calc_events(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_decay_report(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     tick_size: str | None = None, postgres: Any | None = None,
@@ -132,6 +164,7 @@ async def dispatch_calc_decay_report(
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
 
 
+@_with_replay_cutoff
 async def dispatch_calc_discipline_audit(
     store: RedisRuntimeStore, symbol: str, venue: str, *, window_minutes: int = 30,
     tick_size: str | None = None, cost_statement: str | None = None,
@@ -148,19 +181,12 @@ async def dispatch_calc_discipline_audit(
     try:
         cap.validate_scope(symbol, venue)
         tick_size = _frozen_tick(symbol, venue, tick_size)
-        from market_service.microstructure.contracts import ForwardFit
         _windowed, _vecs, _mids, pairs, _join_log = await _forward_replay_inputs(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
         pairs = pairs or []
-        fits = {}
-        for h in fm.FORWARD_HORIZONS_MS:
-            fit_dict, _ = await dispatch_calc_forward_fit(
-                store, symbol, venue, window_minutes=window_minutes, horizon_ms=h, tick_size=tick_size,
-                postgres=postgres)
-            if not fit_dict:
-                continue
-            fits[h] = ForwardFit.from_dict(fit_dict)
+        fits = {h: fm.fit_forward_ols(pairs, symbol=symbol, venue=venue, horizon_ms=h)[0]
+                for h in fm.FORWARD_HORIZONS_MS}
         out = discipline_audit(forward_pairs=pairs, fits=fits, cost_statement=cost_statement)
         return out, capability_log_entry(cap.name, scope, "ok", detail={"verdict": out["verdict"]})
     except CapabilityDenied as exc:

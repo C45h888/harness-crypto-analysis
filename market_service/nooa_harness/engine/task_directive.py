@@ -48,10 +48,10 @@ _HYPOTHESIS_WORDS = ("hypothes", "h0", "h1")
 _PRICE_TOKEN = re.compile(r"[$]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
 _HORIZON_TOKENS = (
     # (regex, canonical key) — word-boundary anchored, case-insensitive.
-    (re.compile(r"\b1\s*s(?:ec(?:ond)?s?)?\b", re.I), "1s"),
-    (re.compile(r"\b5\s*s(?:ec(?:ond)?s?)?\b", re.I), "5s"),
-    (re.compile(r"\b30\s*s(?:ec(?:ond)?s?)?\b", re.I), "30s"),
-    (re.compile(r"\b60\s*s(?:ec(?:ond)?s?)?\b", re.I), "60s"),
+    (re.compile(r"\b(?:1\s*-?\s*s(?:ec(?:ond)?s?)?|one[\s-]+second)\b", re.I), "1s"),
+    (re.compile(r"\b(?:5\s*-?\s*s(?:ec(?:ond)?s?)?|five[\s-]+seconds?)\b", re.I), "5s"),
+    (re.compile(r"\b(?:30\s*-?\s*s(?:ec(?:ond)?s?)?|thirty[\s-]+seconds?)\b", re.I), "30s"),
+    (re.compile(r"\b(?:60\s*-?\s*s(?:ec(?:ond)?s?)?|sixty[\s-]+seconds?)\b", re.I), "60s"),
     (re.compile(r"\ba\s+minute\b|\bone\s+minute\b|\bnext\s+minute\b", re.I), "60s"),
     (re.compile(r"\b15\s*m(?:in(?:ute)?s?)?\b", re.I), "15m"),
     (re.compile(r"\b1\s*h(?:ou?rs?)?\b|\bone\s+hour\b|\bnext\s+hour\b", re.I), "1h"),
@@ -430,9 +430,7 @@ def build_plan(directive: TaskDirective) -> dict[str, Any]:
     horizon_for_forecast = directive.resolved_horizon_ms
     horizon_note = None
     if directive.horizon_regime == "native" and directive.resolved_horizon_ms is not None:
-        if horizon_for_forecast in (1_000, 5_000, 30_000, 60_000):
-            pre_acquire.append("calc.forward.scenario")
-        else:
+        if horizon_for_forecast not in NATIVE_HORIZONS_MS.values():
             horizon_note = "native ms outside FORWARD_HORIZONS_MS; default forecast horizon"
             horizon_for_forecast = None
     elif directive.horizon_regime == "long":

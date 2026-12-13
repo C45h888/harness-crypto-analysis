@@ -32,6 +32,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import json
+from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from typing import Any, Iterable
 
@@ -42,8 +43,11 @@ from .contracts import (
     FeatureVector,
     ForwardFit,
     ForwardObservation,
+    OFIInterval,
+    OrderBookEvent,
 )
-from .fitting_common import PRECISION, MIN_OBSERVATIONS, _fit_id
+from .fitting_common import PRECISION, MIN_OBSERVATIONS, _fit_id, replay_interval_prefixes
+from .ofi import _mid
 from market_service.runtime.horizons import NATIVE_HORIZON_ORDER
 
 # ---------------------------------------------------------------------------
@@ -56,13 +60,16 @@ from market_service.runtime.horizons import NATIVE_HORIZON_ORDER
 # the plane that FITS at these horizons; the vocabulary is chartered.
 FORWARD_HORIZONS_MS: tuple[int, ...] = NATIVE_HORIZON_ORDER
 MIN_OOS_OBSERVATIONS = 30
-OOS_SPLIT_METHOD = "time-ordered-70/30"
+OOS_SPLIT_METHOD = "time-ordered-70/30-purged-by-label-end-v1"
 FORWARD_SCENARIO_VERSION = "fwd-scenario-v1"
+FORWARD_BUCKET_MS = 10_000
 
-# Frozen per-field definition labels for xt-v2.
+# The xt-v2 wire shape is unchanged. The OFI/AD definitions distinguish an
+# event-time prefix (reset on source degradation) from the old closed bucket;
+# these versions enter the vector and fit schema hashes.
 FEATURE_DEF_VERSIONS: dict[str, str] = {
-    "ofi_10s": "interval_ofi-v2",
-    "ad_10s": "event_mean_best_bid_ask_v1",
+    "ofi_10s": "interval_ofi_prefix_reset-v3",
+    "ad_10s": "event_mean_best_bid_ask_prefix_reset_v2",
     "dmu": "microprice-v1",
     "spread_bps": "spread-v1",
     "obi_top": "obi-top-v1",
@@ -133,8 +140,11 @@ def build_feature_vector(
 
     Floats from substrates/poller must NEVER be passed here — recompute in
     Decimal from raw events/trades first. Unavailable fields are omitted
-    (NULL = not-provided, never zero-filled). ``displacement`` may be passed
-    explicitly (D1 output) or derived from ``quote``; an explicit value wins.
+    (NULL = not-provided, never zero-filled). ``ofi`` and ``average_depth``
+    describe the in-window exact-feed prefix of the aligned 10s bucket through
+    this event, restarting after any degraded source event. ``displacement``
+    may be passed explicitly (D1 output) or derived from ``quote``; an explicit
+    value wins.
     """
     if not symbol or not venue:
         raise ValueError("symbol and venue are required")
@@ -222,10 +232,10 @@ def build_forward_observations(
     series = sorted(mids, key=lambda row: row[0])
     stamps = [ts for ts, _ in series]
 
-    def _at_or_after(t: int) -> Decimal | None:
-        """First mid with ts >= t (bisect; identical to linear scan)."""
+    def _at_or_after(t: int) -> tuple[int, Decimal] | None:
+        """Return both the mid and the timestamp that made it observable."""
         i = bisect.bisect_left(stamps, t)
-        return series[i][1] if i < len(series) else None
+        return series[i] if i < len(series) else None
     log: dict[str, int] = {"excluded_total": 0}
     out: list[ForwardObservation] = []
     for vec in vectors:
@@ -243,16 +253,20 @@ def build_forward_observations(
         y_t: dict[int, str | None] = {}
         y_q: dict[int, str | None] = {}
         exc2: dict[int, str] = {}
+        resolved: dict[int, int] = {}
         for h in FORWARD_HORIZONS_MS:
             target = vec.ts_ms + h
             fwd = _at_or_after(target)
+            # Sparse quotes can resolve after the nominal horizon, across a gap
+            # that would go unnoticed if we only checked through t+h.
+            endpoint = fwd[0] if fwd else target
             bad_span = None
             for span in quality_spans or ():
                 try:
                     span_lo = int(span["start_ts_ms"])
                     span_hi = int(span["end_ts_ms"])
                     span_quality = str(span.get("quality") or "")
-                    if span_quality != "exact_feed" and span_lo < target and span_hi > vec.ts_ms:
+                    if span_quality != "exact_feed" and span_lo < endpoint and span_hi > vec.ts_ms:
                         bad_span = str(span.get("reason") or span_quality or "invalid_quality")
                         break
                 except (KeyError, TypeError, ValueError):
@@ -268,13 +282,20 @@ def build_forward_observations(
                 log[f"excluded_{h}"] = log.get(f"excluded_{h}", 0) + 1
                 log["excluded_total"] += 1
                 continue
+            if base[0] != vec.ts_ms:
+                y_t[h], y_q[h], exc2[h] = None, None, "missing_anchor_quote"
+                log[f"excluded_{h}"] = log.get(f"excluded_{h}", 0) + 1
+                log["excluded_total"] += 1
+                continue
+            resolved[h] = fwd[0]
             with localcontext() as ctx:
                 ctx.prec = PRECISION
-                dq = fwd - base
+                dq = fwd[1] - base[1]
                 y_q[h] = format(dq, "f")
                 y_t[h] = format(dq / tick_size, "f")
         out.append(ForwardObservation(x=vec, y_ticks=y_t, y_quote=y_q,
-                                      price_source="microstructure_mid", excluded=exc2))
+                                      price_source="microstructure_mid", excluded=exc2,
+                                      resolved_target_ts_ms=resolved))
     return out, log
 
 
@@ -294,6 +315,9 @@ def _forward_input_hash(symbol: str, venue: str, horizon_ms: int,
         "feature_schema_hash": feature_schema_hash_value,
         "xs": [p.x.to_dict() for p in pairs],
         "ys": [p.y_ticks.get(horizon_ms) for p in pairs],
+        "excluded": [p.excluded.get(horizon_ms) for p in pairs],
+        "label_ends": [p.resolved_target_ts_ms.get(horizon_ms) for p in pairs],
+        "split_method": OOS_SPLIT_METHOD,
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -383,6 +407,90 @@ def _prediction_metrics(actual: list[Decimal], predicted: list[Decimal],
 # ---------------------------------------------------------------------------
 
 
+def _eligible_forward_rows(
+    pairs: list[ForwardObservation], horizon_ms: int, keys: tuple[str, ...],
+    *, symbol: str, venue: str,
+) -> list[ForwardObservation]:
+    """Select finite, complete rows in the supplied chronological tape order."""
+    eligible = []
+    for pair in pairs:
+        x = pair.x
+        target = pair.y_ticks.get(horizon_ms)
+        if (x.quality != "exact_feed" or x.symbol.upper() != symbol.upper()
+                or x.venue != venue or target is None or horizon_ms in pair.excluded):
+            continue
+        try:
+            if Decimal(target).is_finite() and all(Decimal(x.fields[k]).is_finite() for k in keys):
+                eligible.append(pair)
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            continue
+    return eligible
+
+
+@dataclass(frozen=True)
+class _PurgedSplit:
+    train: tuple[int, ...]
+    test: tuple[int, ...]
+    cut: int
+    cutoff_ts_ms: int | None
+    n_train_purged: int
+    n_train_unresolved: int
+    n_oos_unresolved: int
+
+
+def _purged_split(rows: list[ForwardObservation], horizon_ms: int) -> _PurgedSplit:
+    """Keep the nominal OOS suffix; purge unsafe labels from its training prefix.
+
+    A label whose endpoint shares the first test timestamp isn't knowable
+    strictly before that origin. Do not backfill purged rows from the holdout.
+    """
+    n = len(rows)
+    cut = max(1, n * 7 // 10) if n else 0
+    if cut == n:
+        return _PurgedSplit((), (), cut, None, 0, 0, 0)
+    cutoff = rows[cut].x.ts_ms
+    train, test = [], []
+    purged = train_unknown = test_unknown = 0
+    for i, pair in enumerate(rows):
+        endpoint = pair.resolved_target_ts_ms.get(horizon_ms)
+        valid = type(endpoint) is int and endpoint >= pair.x.ts_ms + horizon_ms
+        if i < cut:
+            if not valid:
+                train_unknown += 1
+            elif endpoint >= cutoff:
+                purged += 1
+            else:
+                train.append(i)
+        elif not valid:
+            test_unknown += 1
+        else:
+            test.append(i)
+    return _PurgedSplit(tuple(train), tuple(test), cut, cutoff, purged, train_unknown, test_unknown)
+
+
+def verified_oos_pairs(fit: ForwardFit, pairs: list[ForwardObservation]) -> list[ForwardObservation] | None:
+    """Reconstruct the exact validation population, or refuse unverifiable provenance."""
+    if (fit.horizon_ms not in FORWARD_HORIZONS_MS or fit.model_version != FORWARD_MODEL_VERSION
+            or fit.split_method != OOS_SPLIT_METHOD or fit.oos_cutoff_ts_ms is None or not fit.n_train):
+        return None
+    ordered = sorted(pairs, key=lambda p: p.x.ts_ms)
+    if _forward_input_hash(fit.symbol, fit.venue, fit.horizon_ms, ordered,
+                           feature_keys=fit.feature_keys,
+                           feature_schema_hash_value=fit.feature_schema_hash) != fit.input_hash:
+        return None
+    if _fit_id("fwd", fit.input_hash) != fit.fit_id:
+        return None
+    rows = _eligible_forward_rows(ordered, fit.horizon_ms, fit.feature_keys,
+                                  symbol=fit.symbol, venue=fit.venue)
+    split = _purged_split(rows, fit.horizon_ms)
+    if (fit.oos_cut, fit.oos_cutoff_ts_ms, fit.n_train, fit.n_oos, fit.n_train_purged,
+        fit.n_train_unresolved, fit.n_oos_unresolved) != (
+            split.cut, split.cutoff_ts_ms, len(split.train), len(split.test), split.n_train_purged,
+            split.n_train_unresolved, split.n_oos_unresolved):
+        return None
+    return [rows[i] for i in split.test]
+
+
 def fit_forward_ols(
     pairs: list[ForwardObservation],
     *,
@@ -398,19 +506,19 @@ def fit_forward_ols(
     Usable rows: vector quality ``exact_feed`` with a non-NULL y for this
     horizon. Design columns: ``feature_keys`` (default: explicit sorted
     union of present fields, complete-case rows only, intercept always added).
-    Time-ordered 70/30 train/test split is fitted on train only; OOS metrics
-    score fixed train coefficients against the held-out segment. ``status``
+    OOS coefficients use the first 70% minus labels not known strictly before
+    the first holdout anchor. Deployment coefficients still use the full
+    fitted window. ``status``
     remains the compatibility projection, while ``estimation_status`` and
     ``validation_status`` distinguish a fitted model from a validated one.
     """
     if horizon_ms not in FORWARD_HORIZONS_MS:
         raise ValueError(f"unsupported horizon_ms: {horizon_ms!r}")
-    candidates = [p for p in pairs
-                  if p.x.quality == "exact_feed" and p.y_ticks.get(horizon_ms) is not None]
+    pairs = sorted(pairs, key=lambda p: p.x.ts_ms)  # stable; keep tape order for ties
+    candidates = _eligible_forward_rows(pairs, horizon_ms, (), symbol=symbol, venue=venue)
     requested_keys = tuple(sorted(feature_keys or {k for p in candidates for k in p.x.fields}))
-    # Complete-case rows are explicit: missing is not zero and cannot silently
-    # disappear during prediction. A different subset is a different model.
-    usable = [p for p in candidates if all(k in p.x.fields for k in requested_keys)]
+    usable = _eligible_forward_rows(candidates, horizon_ms, requested_keys, symbol=symbol, venue=venue)
+    split = _purged_split(usable, horizon_ms)
     n_excluded = len(pairs) - len(usable)
     definition_versions: dict[str, str] = {}
     for p in usable:
@@ -430,7 +538,6 @@ def fit_forward_ols(
         "feature_keys": requested_keys,
         "feature_schema_hash": schema_digest,
         "feature_definition_versions": definition_versions,
-        "n_train": 0, "n_oos": 0, "oos_cut": 0,
         "split_method": OOS_SPLIT_METHOD,
         "train_r2": None, "oos_r2": None, "oos_mae": None,
         "oos_rmse": None, "baseline_oos_r2": None,
@@ -457,7 +564,7 @@ def fit_forward_ols(
             feature_keys=model_meta["feature_keys"],
             feature_schema_hash=model_meta["feature_schema_hash"],
             feature_definition_versions=model_meta["feature_definition_versions"],
-            n_train=model_meta["n_train"], n_oos=model_meta["n_oos"],
+            n_train=len(split.train), n_oos=len(split.test),
             split_method=model_meta["split_method"],
             train_r2=(format(model_meta["train_r2"], "f")
                       if model_meta["train_r2"] is not None else None),
@@ -477,7 +584,9 @@ def fit_forward_ols(
             oos_betas={k: format(v, "f") for k, v in model_meta["oos_betas"].items()},
             oos_resid_std=(format(model_meta["oos_resid_std"], "f")
                            if model_meta["oos_resid_std"] is not None else None),
-            oos_cut=model_meta["oos_cut"],
+            oos_cut=split.cut, oos_cutoff_ts_ms=split.cutoff_ts_ms,
+            n_train_purged=split.n_train_purged, n_train_unresolved=split.n_train_unresolved,
+            n_oos_unresolved=split.n_oos_unresolved,
         )
 
     keys = list(requested_keys)
@@ -485,7 +594,6 @@ def fit_forward_ols(
     # intercept and would singularize the normal equations). Dropped keys
     # are simply absent from betas/stderr — documented, never imputed.
     if usable:
-        counts = len(usable)
         kept: list[str] = []
         for k in keys:
             vals = [p.x.fields.get(k) for p in usable]
@@ -499,22 +607,10 @@ def fit_forward_ols(
             return _make({"intercept": Decimal(0)}, {"intercept": None},
                           None, None, False, None, {}, "insufficient", len(usable)), usable
         cols = ["intercept", *keys]
-        X: list[list[Decimal]] = []
-        y: list[Decimal] = []
-        kept: list[ForwardObservation] = []
-        for p in usable:
-            try:
-                row = [Decimal(1)] + [Decimal(p.x.fields[k]) for k in keys]
-                yval = Decimal(str(p.y_ticks[horizon_ms]))
-            except Exception:
-                continue
-            X.append(row)
-            y.append(yval)
-            kept.append(p)
+        kept = usable
+        X = [[Decimal(1), *(Decimal(p.x.fields[k]) for k in keys)] for p in kept]
+        y = [Decimal(p.y_ticks[horizon_ms]) for p in kept]
         n = len(y)
-        if n < 2:
-            return _make({"intercept": Decimal(0)}, {"intercept": None},
-                          None, None, False, None, {}, "insufficient", n), usable
         if not keys:
             # Intercept-only null model: estimable but carries no feature
             # information — must not wear validated/provisional.
@@ -523,7 +619,6 @@ def fit_forward_ols(
                 ybar0 = sum(y, Decimal(0)) / Decimal(n)
             return _make({"intercept": ybar0}, {"intercept": None},
                           None, None, False, None, {}, "insufficient", n), kept
-        k = len(cols)
         solved = _solve_ols(X, y)
         if solved is None:
             return _make({c: Decimal(0) for c in cols}, {c: None for c in cols},
@@ -537,27 +632,28 @@ def fit_forward_ols(
         resid_std = full_stats["resid_std"]
         hetero = bool(full_stats["hetero"])
 
-        # Genuine time-ordered OOS evaluation: coefficients are fitted on the
-        # first 70% only and never use the held-out targets.
-        cut = max(1, int(n * 0.7))
-        train_X, train_y = X[:cut], y[:cut]
-        test_X, test_y = X[cut:], y[cut:]
-        train_solved = _solve_ols(train_X, train_y)
+        # Train-only column selection: a feature varying only in the holdout
+        # must not make the purged training design singular.
+        train_X = [X[i] for i in split.train]
+        train_y = [y[i] for i in split.train]
+        test_X = [X[i] for i in split.test]
+        test_y = [y[i] for i in split.test]
+        active = [0] + [j for j in range(1, len(cols))
+                        if train_X and any(row[j] != train_X[0][j] for row in train_X)]
+        train_design = [[row[j] for j in active] for row in train_X]
+        train_solved = _solve_ols(train_design, train_y) if len(active) > 1 else None
         oos: Decimal | None = None
         oos_metrics: dict[str, Decimal | None] = {"r2": None, "mae": None, "rmse": None}
         train_stats: dict[str, Any] | None = None
         if train_solved is not None:
             train_beta, train_inverse = train_solved
-            train_stats = _ols_diagnostics(train_X, train_y, train_beta, train_inverse)
+            train_stats = _ols_diagnostics(train_design, train_y, train_beta, train_inverse)
             train_mean = sum(train_y, Decimal(0)) / Decimal(len(train_y))
-            test_hat = [sum(b * v for b, v in zip(train_beta, row)) for row in test_X]
+            test_hat = [sum(b * row[j] for b, j in zip(train_beta, active)) for row in test_X]
             oos_metrics = _prediction_metrics(test_y, test_hat, train_mean)
             oos = oos_metrics["r2"]
-            model_meta["oos_betas"] = dict(zip(cols, train_beta))
+            model_meta["oos_betas"] = {cols[j]: b for j, b in zip(active, train_beta)}
             model_meta["oos_resid_std"] = train_stats["resid_std"]
-        model_meta["n_train"] = len(train_y)
-        model_meta["n_oos"] = len(test_y)
-        model_meta["oos_cut"] = cut
         model_meta["train_r2"] = train_stats["r2"] if train_stats else None
         model_meta["oos_r2"] = oos_metrics["r2"]
         model_meta["oos_mae"] = oos_metrics["mae"]
@@ -567,17 +663,18 @@ def fit_forward_ols(
         baseline_oos: dict[str, Decimal | None] = {"r2": None, "mae": None, "rmse": None}
         if "ofi_10s" in keys:
             ofi_index = 1 + keys.index("ofi_10s")
-            baseline_X = [[Decimal(1), row[ofi_index]] for row in X]
-            baseline_train = _solve_ols(baseline_X[:cut], y[:cut])
+            baseline_train_X = [[Decimal(1), row[ofi_index]] for row in train_X]
+            baseline_test_X = [[Decimal(1), row[ofi_index]] for row in test_X]
+            baseline_train = _solve_ols(baseline_train_X, train_y)
             if baseline_train is not None:
                 baseline_beta, _baseline_inverse = baseline_train
-                baseline_mean = sum(y[:cut], Decimal(0)) / Decimal(max(cut, 1))
+                baseline_mean = sum(train_y, Decimal(0)) / Decimal(len(train_y))
                 baseline_hat = [sum(b * v for b, v in zip(baseline_beta, row))
-                                for row in baseline_X[cut:]]
-                baseline_oos = _prediction_metrics(y[cut:], baseline_hat, baseline_mean)
+                                for row in baseline_test_X]
+                baseline_oos = _prediction_metrics(test_y, baseline_hat, baseline_mean)
                 comp = {
                     "beta_ofi": format(baseline_beta[1], "f"),
-                    "n": str(n),
+                    "n": str(len(train_y) + len(test_y)),
                     "oos_r2": (format(baseline_oos["r2"], "f")
                                if baseline_oos["r2"] is not None else ""),
                     "oos_mae": (format(baseline_oos["mae"], "f")
@@ -598,7 +695,7 @@ def fit_forward_ols(
             baseline_available = baseline_oos["r2"] is not None
             if not enough_oos or oos is None or not enough_train:
                 model_meta["validation_status"] = "unvalidated"
-            elif positive_skill and baseline_available and not hetero:
+            elif positive_skill and baseline_available and not train_stats["hetero"]:
                 model_meta["validation_status"] = "validated"
             else:
                 model_meta["validation_status"] = "provisional"
@@ -650,20 +747,31 @@ def predict_distribution(
                         f"feature definition mismatch for {key}: "
                         f"fit={expected_def!r}, vector={actual_def!r}"
                     )
-    calibration_status = (calibration or {}).get("status") if calibration else None
-    probability_allowed = (
-        calibration_status == "passed"
-        and fit.validation_status == "validated"
-    )
-    if probability_allowed:
-        probability_reason = None
+    threshold = theta_ticks if theta_ticks is not None else Decimal(0)
+    try:
+        calibration_theta = Decimal(str((calibration or {}).get("theta_ticks")))
+    except ArithmeticError:
+        calibration_theta = None
+    if fit.bridge:
+        probability_reason = "long_horizon_calibration_not_tested"
     elif fit.validation_status != "validated":
         probability_reason = "forecast_validation_not_passed"
+    elif (fit.model_version != FORWARD_MODEL_VERSION or fit.split_method != OOS_SPLIT_METHOD
+          or fit.oos_cutoff_ts_ms is None or not fit.n_train or not fit.n_oos):
+        probability_reason = "purged_oos_population_unverified"
+    elif calibration is None:
+        probability_reason = "calibration_not_provided"
+    elif calibration.get("status") != "passed":
+        probability_reason = str(calibration.get("reason") or "calibration_not_passed")
+    elif (calibration.get("fit_id"), calibration.get("horizon_ms"), calibration.get("split_method"),
+          calibration.get("oos_cutoff_ts_ms"), calibration.get("n"), calibration_theta) != (
+            fit.fit_id, fit.horizon_ms, fit.split_method, fit.oos_cutoff_ts_ms, fit.n_oos, threshold):
+        probability_reason = "calibration_scope_mismatch"
+    elif fit.resid_std is None or Decimal(fit.resid_std) <= 0:
+        probability_reason = "forecast_residual_scale_unavailable"
     else:
-        probability_reason = (
-            "calibration_not_provided" if calibration is None
-            else str((calibration or {}).get("reason") or "calibration_not_passed")
-        )
+        probability_reason = None
+    probability_allowed = probability_reason is None
     with localcontext() as ctx:
         ctx.prec = PRECISION
         betas = {kk: Decimal(vv) for kk, vv in fit.betas.items()}
@@ -684,8 +792,9 @@ def predict_distribution(
             "resid_std": format(resid, "f") if resid is not None else None,
             "fit_id": fit.fit_id,
             "horizon_ms": fit.horizon_ms,
-            "forecast_type": "native_forecast",
-            "horizon_regime": "native",
+            "forecast_type": "long_horizon_bridge" if fit.bridge else "native_forecast",
+            "horizon_regime": "long" if fit.bridge else "native",
+            **({"bridge": dict(fit.bridge), "calibration_scope": "source_horizon_only"} if fit.bridge else {}),
             "assumptions": {
                 "gaussian_probability": True,
                 "linear_impact_scaling": False,
@@ -695,8 +804,9 @@ def predict_distribution(
         }
         if probability_allowed and resid is not None and resid > 0:
             from math import erf, sqrt as _sqrt
-            z = float(exp / resid)
-            out["p_positive"] = str(0.5 * (1.0 + erf(z / _sqrt(2.0))))
+            if threshold == 0:
+                z = float(exp / resid)
+                out["p_positive"] = str(0.5 * (1.0 + erf(z / _sqrt(2.0))))
             if theta_ticks is not None:
                 zt = float((exp - theta_ticks) / resid)
                 out["p_above_theta"] = str(0.5 * (1.0 + erf(zt / _sqrt(2.0))))
@@ -724,18 +834,25 @@ def calibration_report(
         raise ValueError("n_bins must be >= 2")
     if max_bin_error < 0 or min_bin_observations < 1:
         raise ValueError("invalid calibration gate configuration")
-    candidates = [p for p in pairs
-                  if p.x.quality == "exact_feed"
-                  and p.y_ticks.get(fit.horizon_ms) is not None]
-    keys = tuple(k for k in fit.feature_keys if k != "intercept")
-    eligible = [p for p in candidates if all(k in p.x.fields for k in keys)]
-    cut = fit.oos_cut if fit.oos_cut > 0 else max(1, int(len(eligible) * 0.7))
-    oos_pairs = eligible[cut:]
+    threshold = theta_ticks if theta_ticks is not None else Decimal(0)
+    receipt = {
+        "fit_id": fit.fit_id, "horizon_ms": fit.horizon_ms,
+        "split_method": fit.split_method, "oos_cutoff_ts_ms": fit.oos_cutoff_ts_ms,
+        "theta_ticks": format(threshold, "f"),
+    }
+    oos_pairs = verified_oos_pairs(fit, pairs)
+    if oos_pairs is None:
+        return {
+            **receipt, "n": 0, "n_bins": n_bins, "bins": [],
+            "status": "insufficient", "calibrated": False,
+            "reason": "purged_oos_population_unverified",
+            "refusal": "probability refused: the purged OOS population could not be verified",
+        }
+    keys = fit.feature_keys
     sigma_raw = fit.oos_resid_std
     if not fit.oos_betas or sigma_raw is None:
         return {
-            "fit_id": fit.fit_id, "horizon_ms": fit.horizon_ms,
-            "n": 0, "n_bins": n_bins, "bins": [],
+            **receipt, "n": 0, "n_bins": n_bins, "bins": [],
             "status": "insufficient", "calibrated": False,
             "reason": "train_only_oos_predictions_unavailable",
             "refusal": "probability refused: OOS prediction population unavailable",
@@ -743,14 +860,12 @@ def calibration_report(
     sigma = Decimal(str(sigma_raw))
     if sigma <= 0 or len(oos_pairs) < min_observations:
         return {
-            "fit_id": fit.fit_id, "horizon_ms": fit.horizon_ms,
-            "n": len(oos_pairs), "n_bins": n_bins, "bins": [],
+            **receipt, "n": len(oos_pairs), "n_bins": n_bins, "bins": [],
             "status": "insufficient", "calibrated": False,
             "reason": "insufficient_oos_probability_observations",
             "refusal": "probability refused: insufficient OOS calibration sample",
         }
     from math import erf, sqrt as _sqrt
-    threshold = theta_ticks or Decimal(0)
     scored: list[tuple[Decimal, int]] = []
     betas = {key: Decimal(value) for key, value in fit.oos_betas.items()}
     for pair in oos_pairs:
@@ -789,8 +904,7 @@ def calibration_report(
         })
     passed = min_bin_ok and max_error <= max_bin_error
     return {
-        "fit_id": fit.fit_id, "horizon_ms": fit.horizon_ms,
-        "theta_ticks": format(threshold, "f"), "n": len(scored),
+        **receipt, "n": len(scored),
         "n_bins": n_bins, "bins": bins,
         "max_bin_error": format(max_error, "f"),
         "max_allowed_bin_error": format(max_bin_error, "f"),
@@ -847,7 +961,7 @@ def evaluate_forward_scenario(
     mu = Decimal(str(dist["expected_ticks"]))
     sig_raw = dist.get("resid_std")
     sig = Decimal(str(sig_raw)) if sig_raw is not None else None
-    null_probs = (sig is None or sig <= 0 or not calibrated)
+    null_probs = not calibrated or dist["probability_status"] == "refused"
     # SE projection for bands.
     band_method = "null-no-se"
     se_mu: Decimal | None = None
@@ -883,7 +997,7 @@ def evaluate_forward_scenario(
         "band_note": None if se_mu is not None else "stderr null: no band range",
         "assumption": "normal-approx from D5 residual std; stated, not proven",
         "calibration": calibration or {
-            "status": "not_run", "calibrated": calibrated,
+            "status": "not_run", "calibrated": False,
             "refusal": "probability refused: calibration report required",
         },
         "forecast_type": "native_forecast" if not fit.bridge else "long_horizon_bridge",
@@ -893,8 +1007,10 @@ def evaluate_forward_scenario(
             "linear_impact_scaling": False,
             **({"bridge": dict(fit.bridge)} if fit.bridge else {}),
         },
-        "probability_status": "validated" if not null_probs else "refused",
-        "probability_reason": None if not null_probs else dist.get("probability_reason"),
+        "probability_status": "model_implied" if not null_probs else "refused",
+        "probability_reason": (None if not null_probs else
+                               calibration_refusal or dist.get("probability_reason") or "caller_refused"),
+        "probability_note": "Target and stop thresholds are Gaussian projections, not separately calibrated.",
         "kind": "forward-conditional (horizon-native)",
         "targets": [], "invalidations": [],
     }
@@ -959,6 +1075,7 @@ def skill_decay_report(
     """D9 per-horizon skill-decay curves with bands (read-only over D4 OOS)."""
     per_h: dict[str, Any] = {}
     nulls: list[str] = []
+    finalized: list[int] = []
     for h in sorted(fits):
         f = fits[h]
         if f.bridge:
@@ -970,7 +1087,8 @@ def skill_decay_report(
                         and p.x.quality == "exact_feed")
             per_h[str(h)] = {
                 "oos_skill": f.oos_skill, "n": None, "status": f.status,
-                "validation_status": f.validation_status, "n_oos": f.n_oos,
+                "validation_status": f.validation_status, "n_oos": None,
+                "source_n_oos": (f.bridge.get("source_oos") or {}).get("n_oos"),
                 "extrapolated": True,
                 "bridge": dict(f.bridge),
                 "source_horizon_ms": src,
@@ -988,16 +1106,13 @@ def skill_decay_report(
                          "validation_status": f.validation_status,
                          "n_oos": f.n_oos}
         if (f.status == "insufficient" or f.oos_skill is None
-                or f.validation_status != "validated"):
+                or f.validation_status != "validated" or not verified_oos_pairs(f, pairs)):
             nulls.append(
                 f"{h}: no validated skill (status={f.status}, "
                 f"validation={f.validation_status}, n_oos={f.n_oos}) — null is a result"
             )
-    finalized = [h for h in sorted(fits)
-                 if not fits[h].bridge
-                 and fits[h].status != "insufficient"
-                 and fits[h].validation_status == "validated"
-                 and fits[h].oos_skill is not None]
+        else:
+            finalized.append(h)
     per_regime = None
     if regime_of:
         per_regime = {}
@@ -1020,12 +1135,57 @@ def skill_decay_report(
 from .fitting_common import _norm_cdf  # noqa: E402, F401
 
 # ---------------------------------------------------------------------------
-# Forward window replay (pure — owns the interval-attach math)
+# Forward window replay (pure — owns the point-in-time feature math)
 # ---------------------------------------------------------------------------
 
+def replay_forward_features(
+    windowed: list[OrderBookEvent],
+    *,
+    symbol: str,
+    venue: str,
+    degraded_spans: list[dict[str, Any]] | None = None,
+) -> tuple[list[FeatureVector], list[dict[str, Any]]]:
+    """Build point-in-time vectors from an already sliced replay window.
+
+    Exact events use the aligned 10s bucket's observed prefix including their
+    own transition. A degraded source event omits OFI/AD and clears the prefix
+    for subsequent events. Quote-derived fields use the event's current quote.
+    The external spans are passed on for label exclusions, not used to change
+    previously observed feature values or quality.
+    """
+    prefixes = replay_interval_prefixes(windowed, interval_ms=FORWARD_BUCKET_MS)
+    vectors: list[FeatureVector] = []
+    quality_spans: list[dict[str, Any]] = [
+        span for span in (degraded_spans or ())
+        if isinstance(span, dict) and "start_ts_ms" in span and "end_ts_ms" in span
+    ]
+    for index, (event, prefix) in enumerate(zip(windowed, prefixes)):
+        ts = event.current.exchange_ts_ms
+        quality = event.source_quality
+        ofi, average_depth = prefix if prefix is not None else (None, None)
+        try:
+            vectors.append(build_feature_vector(
+                symbol=symbol, venue=venue, ts_ms=ts,
+                ofi=ofi, average_depth=average_depth,
+                quote=event.current, quality=quality,
+            ))
+        except (TypeError, ValueError):
+            continue
+        if quality != "exact_feed":
+            next_ts = (windowed[index + 1].current.exchange_ts_ms
+                       if index + 1 < len(windowed) else ts + 1)
+            quality_spans.append({
+                "start_ts_ms": ts,
+                "end_ts_ms": next_ts,
+                "quality": quality,
+                "reason": quality,
+            })
+    return vectors, quality_spans
+
+
 def replay_forward_window(
-    windowed: list[Any],
-    intervals: list[Any],
+    windowed: list[OrderBookEvent],
+    intervals: list[OFIInterval] | None = None,
     *,
     symbol: str,
     venue: str,
@@ -1033,52 +1193,19 @@ def replay_forward_window(
     window_start_ms: int,
     window_end_ms: int,
     degraded_spans: list[dict[str, Any]] | None = None,
-) -> tuple[list[Any], list[tuple[int, Decimal]], list[Any], dict[str, int]]:
-    """Attach enclosing-interval OFI/AD to each event and join forward pairs.
+) -> tuple[list[FeatureVector], list[tuple[int, Decimal]], list[ForwardObservation], dict[str, int]]:
+    """Replay point-in-time features and join forward labels on the same tape.
 
-    Pure deterministic helper owned by the fitting plane: tooling supplies
-    already-replayed ``windowed`` events + ``intervals`` + pre-derived
-    ``degraded_spans`` and the window bounds; all vector math + quality spans
-    + forward joins happen here so every forward consumer (forecast,
-    distribution, scenario, hypothesis, decay, discipline) shares one
-    semantic. Degraded spans are WINDOW-SCOPED [start_ts_ms, end_ts_ms]
-    intervals of tape degradation (capture gaps, discontinuities, degraded
-    feed) — a target is refused only when it CROSSES a span, never because a
-    cumulative transport counter is non-zero. Nothing is bridged across an
-    unknown discontinuity.
+    Tooling supplies events already sliced to the requested window and
+    window-scoped spans of capture gaps, discontinuities, or degraded feed.
+    Forward targets crossing a degraded span are refused; cumulative transport
+    counters are not quality gates. The optional ``intervals`` argument is
+    accepted for backwards compatibility but ignored: neither its presence
+    nor its completed quality or measurements is known at an earlier event.
     """
-    from .ofi import _mid
-
-    interval_by_start = {iv.start_ts_ms: iv for iv in intervals}
-    vectors: list[Any] = []
-    quality_spans: list[dict[str, Any]] = [
-        span for span in (degraded_spans or ())
-        if isinstance(span, dict) and "start_ts_ms" in span and "end_ts_ms" in span
-    ]
-    for index, event in enumerate(windowed):
-        interval_start = (event.current.exchange_ts_ms // 10_000) * 10_000
-        interval = interval_by_start.get(interval_start)
-        quality = event.source_quality
-        if interval is not None and interval.quality != "exact_feed":
-            quality = interval.quality
-        try:
-            vectors.append(build_feature_vector(
-                symbol=symbol, venue=venue, ts_ms=event.current.exchange_ts_ms,
-                ofi=interval.ofi if interval is not None else None,
-                average_depth=interval.average_depth if interval is not None else None,
-                quote=event.current, quality=quality,
-            ))
-        except (TypeError, ValueError):
-            continue
-        if quality != "exact_feed":
-            next_ts = (windowed[index + 1].current.exchange_ts_ms
-                       if index + 1 < len(windowed) else event.current.exchange_ts_ms + 1)
-            quality_spans.append({
-                "start_ts_ms": event.current.exchange_ts_ms,
-                "end_ts_ms": next_ts,
-                "quality": quality,
-                "reason": quality,
-            })
+    vectors, quality_spans = replay_forward_features(
+        windowed, symbol=symbol, venue=venue, degraded_spans=degraded_spans,
+    )
     mids = [(e.current.exchange_ts_ms, _mid(e.current)) for e in windowed]
     pairs, log = build_forward_observations(
         vectors, mids, tick_size=tick_size, venue=venue,

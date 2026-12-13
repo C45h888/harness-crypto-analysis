@@ -210,6 +210,13 @@ def render_frame_block(frame: Any) -> str:
         lines.append(
             "  known-null fields (cite as null findings, never numbers): "
             f"{', '.join(frame.get('known_nulls') or [])[:400]}")
+    primary = frame.get("primary_evidence")
+    if primary:
+        lines.append("  exact current-run scalar paths (point estimates and calibrated probabilities are separate):")
+        lines.extend(f"    {row['path']} = {row['value']}" for row in primary)
+    if frame.get("comparison"):
+        lines.append("  quoted-tape response comparison, not a causal test: "
+                     + json.dumps(frame["comparison"], ensure_ascii=False))
     return "\n".join(lines) + "\n\n"
 
 

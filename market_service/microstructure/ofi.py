@@ -25,6 +25,11 @@ def _mid(quote: BestQuoteState) -> Decimal:
     return (quote.bid_price + quote.ask_price) / Decimal(2)
 
 
+def _event_depth(event: OrderBookEvent) -> Decimal:
+    """Best bid/ask depth sample from a single transition's current quote."""
+    return (event.current.bid_qty + event.current.ask_qty) / Decimal(2)
+
+
 def event_contribution(previous: BestQuoteState, current: BestQuoteState) -> Decimal:
     """Return the paper's exact best-quote event contribution e_n."""
     previous.validate()
@@ -89,7 +94,7 @@ class OFIAggregator:
                 first_update_id=None, last_update_id=None, quality="insufficient",
                 depth_estimator=DEPTH_ESTIMATOR,
             )
-        depths = [(e.current.bid_qty + e.current.ask_qty) / Decimal(2) for e in events]
+        depths = [_event_depth(e) for e in events]
         first_prev, last_curr = events[0].previous, events[-1].current
         return OFIInterval(
             symbol=self._symbol or "", venue=self._venue or "", start_ts_ms=start,

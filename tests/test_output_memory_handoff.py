@@ -19,6 +19,7 @@ from tests.test_engine import (
     _track_tools,
     _wake,
 )
+from tests.test_output_authoring import _exact_derive
 from tests.test_track_characterization import _evidence_prefix
 
 PRIOR = "HISTORICAL-ONLY-PRIOR-RECALL-SENTINEL"
@@ -44,7 +45,7 @@ class OutputMemoryHandoffTests(unittest.IsolatedAsyncioTestCase):
         derive = json.loads(_staged_narration("P6", final=True))
         derive["summary"] = "Too short."  # Force the single correction turn.
         derive["tool_calls"] = [_recall("derive-not-allowed")]
-        correction = json.loads(_staged_narration("P6", final=True))
+        correction = json.loads(_exact_derive())
         correction["tool_calls"] = [_recall("correction-not-allowed")]
         correction["evidence"].append({
             "path": "memory.recall → data[0].content",
@@ -52,8 +53,7 @@ class OutputMemoryHandoffTests(unittest.IsolatedAsyncioTestCase):
         })
         answer = {
             "phase": "P6",
-            "summary": ("The one-sided flow supports the fit's diagnostic reading, "
-                        "but it does not establish the hypothesis without a suitable test."),
+            "summary_claims": ["tape"],
             "tool_calls": [_recall("answer-not-allowed")],
         }
         engine, _, _, memory = _engine(llm_responses=[
@@ -109,7 +109,8 @@ class OutputMemoryHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meta["terminal"], "settled")
         self.assertEqual(meta["passes_per_loop"]["output"], 4)
         self.assertTrue(meta["final_validation"]["correction_used"])
-        self.assertIn(answer["summary"], artifact.answer_text)
+        self.assertEqual(meta["final_validation"]["answer_turn"], "verbalized")
+        self.assertIn("The tape readings include mean depth 15", artifact.answer_text)
         self.assertTrue(all(not item["path"].startswith("memory.")
                             for item in artifact.interpretation["evidence"]))
         artifact_json = json.dumps(artifact.to_dict(), default=str)

@@ -487,36 +487,20 @@ async def run_validation(
 
 def final_evidence_digest(st: CycleRuntimeState) -> str:
     """A small list of resolvable current-run fields, not an old prompt dump."""
-    from ..predicates import resolve_basis_path
+    from ..evidence import comparison_horizon, comparison_status, evidence_rows
+    from ..kb import _bounded_prompt_json
 
     accumulated = st.accumulated_tool_results
-    fields = {
-        "calc.ofi.intervals": ("[0].ofi", "ofi"),
-        "calc.depth.average": ("mean_ad", "n_intervals"),
-        "calc.forward.join": ("n_pairs", "exclusion_log.excluded_total"),
-        "calc.forward.fit": ("status", "horizon_ms", "estimates.r2", "estimates.beta", "oos_skill"),
-        "calc.forward.distribution": ("expected_delta", "p_ge_zero", "pi_95_lo", "pi_95_hi"),
-        "calc.forward.forecast": ("validation_state", "forward_target.y_pred",
-                                  "forward_target.probability_status"),
-        "calc.price.delta": ("route_a_direct.delta_ticks", "route_a_direct.delta_quote", "status"),
-        "calc.hypothesis.test": ("status", "p_value", "hypothesis_id"),
-        "calc.discipline.audit": ("verdict",),
-    }
-    proof = []
-    for head, keys in fields.items():
-        for key in keys:
-            path = f"{head} → {key}"
-            _, resolved, value = resolve_basis_path(path, accumulated)
-            if resolved is not None and isinstance(value, (int, float, str, bool)):
-                proof.append({"path": path, "value": value})
-    for tool, reason in st.controller.recorded_tool_refusals().items():
-        if tool in fields or tool.startswith("calc."):
-            proof.append({"path": f"{tool} → refusal", "value": str(reason)[:250]})
+    plan = getattr(st, "task_plan", None) or {}
+    horizon_ms = plan.get("forecast_horizon_ms")
+    refusals = st.controller.recorded_tool_refusals()
+    comparison = comparison_status((getattr(st, "deterministic_state", None) or {}).get("task"), accumulated,
+                                   horizon_ms=comparison_horizon(plan), refusals=refusals)
+    proof = evidence_rows(accumulated, refusals=refusals, horizon_ms=horizon_ms)
     scenario = {key: accumulated[key] for key in ("calc.scenario.evaluate", "calc.forward.scenario")
                 if key in accumulated}
-    from ..kb import _bounded_prompt_json
-    return _bounded_prompt_json({"citations": proof, "scenario": scenario}, 7_000,
-                                priority=("citations", "scenario"))
+    return _bounded_prompt_json({"citations": proof, "comparison": comparison, "scenario": scenario},
+                                13_000, priority=("citations", "comparison", "scenario"))
 
 
 async def _forced_final_turn(

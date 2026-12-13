@@ -66,12 +66,18 @@ def _fit_pairs(n: int = 150, horizon: int = 5_000):
 
 # ---- D6 ----
 def test_forward_scenario_curves_and_bands():
-    fit, _pairs, _ = _fit_pairs()
+    fit, pairs, _ = _fit_pairs()
     x = _vec(5_000, ofi="4")
     spot = Decimal("100")
-    out = F.evaluate_forward_scenario(
-        fit, x, spot_price=spot, targets=[Decimal("100.10")],
-        invalidations=[Decimal("99.90")], tick_size=TICK)
+    args = {"spot_price": spot, "targets": [Decimal("100.10")],
+            "invalidations": [Decimal("99.90")], "tick_size": TICK}
+    refused = F.evaluate_forward_scenario(fit, x, **args)
+    assert refused["probability_reason"] == "calibration_not_provided"
+    assert refused["targets"][0]["p_ge"] is None
+    # A matched receipt enables Gaussian projections, not calibration of each target.
+    cal = {**F.calibration_report(fit, pairs), "status": "passed"}
+    out = F.evaluate_forward_scenario(fit, x, **args, calibration=cal)
+    assert out["probability_status"] == "model_implied"
     assert out["kind"] == "forward-conditional (horizon-native)"
     assert out["scenario_version"] == "fwd-scenario-v1"
     t = out["targets"][0]
@@ -230,7 +236,7 @@ def test_evidence_v2_compose_and_nulls():
     d = ev2.to_dict()
     assert d["model_version"] == "evidence-v2"
     assert d["expected_dP_ticks"] is not None
-    assert d["p_target"] is not None
+    assert d["p_target"] is None
     assert d["evidence"]["hypothesis_id"] == "H-v2-001"
     rt = json.loads(json.dumps(d))
     assert rt["evidence_id"] == "ev2-test"

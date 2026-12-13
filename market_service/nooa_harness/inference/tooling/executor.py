@@ -125,7 +125,7 @@ async def execute_tool(
         return await dispatch_ns_read(
             store, symbol, namespace=str(args.get("namespace") or ""),
             venue=venue, count=_count,
-            newest_first=bool(args.get("newest_first", True)),
+            newest_first=bool(args.get("newest_first", True)), postgres=postgres,
         )
     if name == "micro.replay":
         payloads = list(args.get("event_payloads") or [])
@@ -202,9 +202,11 @@ async def execute_tool(
             tick_size=_resolved_tick_for_dispatch(symbol, venue, args), postgres=postgres)
     if name in ("calc.events.absorption", "calc.events.walls"):
         kind = "absorption" if name.endswith("absorption") else "walls"
+        comparison = ({"horizon_ms": args["horizon_ms"]}
+                      if kind == "absorption" and "horizon_ms" in args else {})
         return await dispatch_calc_events(
-            store, symbol, venue, kind=kind,
-            window_minutes=int(args.get("window_minutes") or 30), postgres=postgres)
+            store, symbol, venue, kind=kind, window_minutes=int(args.get("window_minutes") or 30),
+            postgres=postgres, **comparison)
     if name == "calc.decay.report":
         return await dispatch_calc_decay_report(
             store, symbol, venue, window_minutes=int(args.get("window_minutes") or 30),

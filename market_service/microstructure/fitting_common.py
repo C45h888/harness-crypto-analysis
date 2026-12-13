@@ -17,7 +17,7 @@ from decimal import Decimal, localcontext
 from typing import Any
 
 from .contracts import FIT_MODEL_VERSION, OFIInterval, OrderBookEvent
-from .ofi import DEPTH_ESTIMATOR
+from .ofi import DEPTH_ESTIMATOR, _event_depth
 
 # ---------------------------------------------------------------------------
 # Frozen quality gates — also used by Route A, Route B, and scenario eval.
@@ -110,6 +110,42 @@ def replay_intervals(
     if tail is not None:
         closed.append(tail)
     return closed
+
+
+def replay_interval_prefixes(
+    events: list[OrderBookEvent], *, interval_ms: int,
+) -> list[tuple[Decimal, Decimal] | None]:
+    """Return each event's as-of (OFI, mean depth) in its aligned interval.
+
+    Accumulate the same transition contributions and best-quote depth samples
+    as closed interval replay, starting with the first in-window event of each
+    bucket. A degraded source event supplies no sample and resets the prefix;
+    the next exact event starts a new prefix even within the same bucket.
+    Later exchange timestamps never enter an earlier feature; ties are processed
+    in tape order. Results are aligned to the original event order.
+    """
+    if interval_ms <= 0:
+        raise ValueError("interval_ms must be positive")
+    zero = Decimal(0)
+    prefixes: list[tuple[Decimal, Decimal] | None] = [None] * len(events)
+    current_bucket: int | None = None
+    ofi = depth_sum = zero
+    count = 0
+    ordered = sorted(enumerate(events), key=lambda item: item[1].current.exchange_ts_ms)
+    for index, event in ordered:
+        bucket = event.current.exchange_ts_ms // interval_ms
+        exact = event.source_quality == "exact_feed"
+        if bucket != current_bucket or not exact:
+            current_bucket = bucket
+            ofi = depth_sum = zero
+            count = 0
+        if not exact:
+            continue
+        ofi += event.contribution
+        depth_sum += _event_depth(event)
+        count += 1
+        prefixes[index] = (ofi, depth_sum / Decimal(count))
+    return prefixes
 
 
 def reconstruct_events(

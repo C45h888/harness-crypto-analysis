@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..evidence import FIXED_TEST_H0, FIXED_TEST_H1, requests_flow_comparison
 from ..predicates import resolve_basis_path
 from ..predicates import unwrap_tool_data as _unwrap_data
 
@@ -72,6 +73,11 @@ def _task_bears_horizons(task: Any, scenario: dict[str, Any] | None) -> bool:
     if scenario is not None:
         return True
     blob = task if isinstance(task, str) else (json.dumps(task) if task else "")
+    if requests_flow_comparison(blob):
+        # A comparison horizon is not an asked price level. Preserve a
+        # genuinely bound target/invalidation without fabricating a scenario.
+        from ..task_directive import parse_task_directive
+        return parse_task_directive(blob, None).has_targets
     return any(hint in blob.lower() for hint in _HORIZON_HINTS)
 
 
@@ -355,8 +361,8 @@ POSITION_BLURB: dict[str, str] = {
                     "testable H0 (only now that the distribution + forecast primary truth "
                     "exists) IN LINE WITH the HYPOTHESIS FRAME rendered below, and run "
                     "calc.hypothesis.test with its hypothesis_id (+ calc.forward.scenario "
-                    "when horizons/targets are present). The frame crosses the prompt "
-                    "variable with actual data; empty prompt → data builds H0/H1. "
+                    "when required). The one-sided test is not a test of the task's mechanism. "
+                    "For a task-specific comparison, use the quote-response evidence instead. "
                     "Then close with tool_calls=[]."),
 }
 
@@ -667,22 +673,10 @@ def build_hypothesis_frame(
         dist = _unwrap_data(accumulated.get(DISTRIBUTION_TOOL))
         fit = _unwrap_data(accumulated.get(FIT_TOOL))
         base = base_summary(accumulated)
-        # Primary truth reads (forecast multivariate + distribution).
-        y_pred: Any = None
-        regime: Any = None
-        if isinstance(forecast, dict):
-            ft = forecast.get("forward_target") or {}
-            y_pred = ft.get("y_pred")
-            regime = forecast.get("regime") or forecast.get("horizon_regime")
-        exp_delta: Any = None
-        pi_lo: Any = None
-        pi_hi: Any = None
-        p_ge_zero: Any = None
-        if isinstance(dist, dict):
-            exp_delta = dist.get("expected_delta")
-            pi_lo = dist.get("pi_95_lo")
-            pi_hi = dist.get("pi_95_hi")
-            p_ge_zero = dist.get("p_ge_zero")
+        dist = dist if isinstance(dist, dict) else {}
+        forecast = forecast if isinstance(forecast, dict) else {}
+        mv = forecast.get("multivariate")
+        mv = mv if isinstance(mv, dict) else {}
         fit_status = fit.get("status") if isinstance(fit, dict) else None
         # Task wording is not itself a directional premise. Only a bound
         # price level or explicit hypothesis seed can define a proposition.
@@ -700,28 +694,28 @@ def build_hypothesis_frame(
             h0 = seed_h0
             h1 = str((seed or {}).get("H1") or "NOT H0").strip() or "NOT H0"
             basis = "directive_seed"
+        elif requests_flow_comparison(task):
+            h0 = "After a signed OFI impulse, opposing quotes replenish and the mid stalls (absorption-like)."
+            h1 = "After a signed OFI impulse, opposing quotes reprice and the mid follows the impulse (continuation-like)."
+            basis, prompt_bearing = "quote_response_comparison", True
         else:
-            # Autonomous: data builds the hypothesis.
-            direction = "flat"
-            try:
-                ref = y_pred if y_pred is not None else exp_delta
-                direction = ("up" if ref is not None and str(ref).startswith("-") is False
-                             and float(str(ref)) > 0 else
-                             "down" if ref is not None and float(str(ref)) < 0 else "flat")
-            except Exception:
-                direction = "flat"
-            h0 = (f"No directional edge (flat): distribution E[Y]={exp_delta}, "
-                  f"forecast Y={y_pred}, fit={fit_status}")
-            h1 = f"Directional edge {direction}: test effect>0 against the distribution"
+            # The implemented test is one-sided at mean X, whatever the
+            # last point forecast sign. Neither absence nor failure to
+            # reject H0 establishes that the market is flat.
+            h0, h1 = FIXED_TEST_H0, FIXED_TEST_H1
             basis = "data_autonomous"
         return {
             "H0": h0, "H1": h1, "basis": basis,
             "prompt_bearing": prompt_bearing,
             "directive_kind": kind,
             "truth": {
-                "forecast_y_pred": y_pred, "forecast_regime": regime,
-                "expected_delta": exp_delta, "pi_95": [pi_lo, pi_hi],
-                "p_ge_zero": p_ge_zero, "fit_status": fit_status,
+                "forecast_expected_ticks": mv.get("expected_ticks"),
+                "forecast_fit_id": mv.get("fit_id"),
+                "forecast_regime": forecast.get("horizon_regime") or forecast.get("regime"),
+                "distribution_expected_ticks": dist.get("expected_ticks"),
+                "distribution_fit_id": dist.get("fit_id"),
+                "interval_95_ticks": [dist.get("interval_lo_95"), dist.get("interval_hi_95")],
+                "p_positive": dist.get("p_positive"), "fit_status": fit_status,
                 "mean_ofi": base.get("mean_ofi"),
                 "mean_ad": base.get("mean_ad"),
                 "n_pairs": base.get("n_pairs"),
@@ -738,20 +732,20 @@ def hypothesis_steer(frame: dict[str, Any]) -> str:
     try:
         truth = frame.get("truth") or {}
         return (
-            "HYPOTHESIS FRAME (prove/disprove the prompt against the data — "
-            "your H0/H1 must stay in line with this distribution):\n"
+            "HYPOTHESIS FRAME (separate the task propositions from the implemented test):\n"
             f"  H0: {frame.get('H0')}\n"
             f"  H1: {frame.get('H1')}\n"
             f"  basis: {frame.get('basis')} (prompt_bearing={frame.get('prompt_bearing')})\n"
-            f"  primary truth — forecast Y={truth.get('forecast_y_pred')} "
-            f"regime={truth.get('forecast_regime')} | distribution "
-            f"E[Y]={truth.get('expected_delta')} PI95={truth.get('pi_95')} "
-            f"P(≥0)={truth.get('p_ge_zero')} | fit={truth.get('fit_status')} | "
+            f"  forecast expected ticks={truth.get('forecast_expected_ticks')} "
+            f"fit_id={truth.get('forecast_fit_id')} regime={truth.get('forecast_regime')} | "
+            f"distribution expected ticks={truth.get('distribution_expected_ticks')} "
+            f"fit_id={truth.get('distribution_fit_id')} interval95={truth.get('interval_95_ticks')} "
+            f"P(>0)={truth.get('p_positive')} | fit={truth.get('fit_status')} | "
             f"base OFI={truth.get('mean_ofi')} AD={truth.get('mean_ad')} "
             f"n_pairs={truth.get('n_pairs')}\n"
-            "Form the testable H0 now (only here — never before the "
-            "distribution/forecast existed) and run calc.hypothesis.test. "
-            "Empty/irrelevant prompt → the data frame above IS the hypothesis."
+            f"  calc.hypothesis.test tests {FIXED_TEST_H0} against {FIXED_TEST_H1} only. "
+            "Do not substitute it for the task-specific comparison or scenario. "
+            "Missing estimates and non-rejection do not establish a flat market."
         )
     except Exception:
         return "Form H0/H1 in line with the distribution and test it."

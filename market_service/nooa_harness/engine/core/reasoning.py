@@ -44,6 +44,7 @@ from ..llm import NarrationStalledError, narration_failure_kind
 from ..fsm import GovernanceEventKind
 from .. import kb
 from .. import gates
+from ..evidence import ABSORPTION_TOOL, comparison_horizon, comparison_status, requests_flow_comparison
 from ..ledger import LedgerKind, ledger_rows, record_entry, render_ledger
 from .chain import (
     JOIN_TOOL,
@@ -235,6 +236,30 @@ async def run_evidence(
                 return await run_runtime_failure(engine, ctx, st)
             break
     engine._name_pending(st)
+    # A generic P3 read is not evidence of the quote-response comparison.
+    # Attempt the registered probe once through ordinary dispatch/governance
+    # when the model didn't call it. Exhausted budget still means not_tested.
+    comparison = {}
+    if requests_flow_comparison(ctx.task):
+        horizon = comparison_horizon(st.task_plan)
+        if horizon and not any(outcome.canonical == ABSORPTION_TOOL and outcome.result == "ok"
+                               for outcome in st.controller.outcomes):
+            prior_turn = st.parsed_current
+            st.dispatched_in_pass = 0
+            st.parsed_current = {"tool_calls": [{"name": ABSORPTION_TOOL, "args": {}}]}
+            st.capability_log.append({
+                "capability": "engine.comparison.probe", "result": "requested",
+                "scope": {"symbol": engine.symbol, "venue": engine.venue},
+                "detail": {"tool": ABSORPTION_TOOL, "horizon_ms": horizon},
+            })
+            try:
+                await engine._dispatch_turn(ctx, st)
+            finally:
+                st.parsed_current = prior_turn
+        comparison = comparison_status(
+            ctx.task, st.accumulated_tool_results, horizon_ms=horizon,
+            refusals=st.controller.recorded_tool_refusals(),
+        )
     st.controller, _ = context._must_govern(
         st.controller, GovernanceEventKind.OPEN_SUBLOOP, SubLoop.VERIFICATION
     )
@@ -266,6 +291,8 @@ async def run_evidence(
                if not _coverage.get(p)]
         ),
     }
+    if comparison:
+        _handoff["quote_response_comparison"] = comparison
     record_entry(
         st.deterministic_state, LedgerKind.HANDOFF, _handoff,
         evidence_refs=(getattr(getattr(ctx, "wake", None), "wake_id", "") or "",),

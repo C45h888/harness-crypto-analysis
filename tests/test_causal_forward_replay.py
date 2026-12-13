@@ -1,0 +1,260 @@
+"""Route C must build point-in-time features from the actual replay tape."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from decimal import Decimal
+
+import pytest
+
+import market_service.microstructure as fm
+from market_service.microstructure.fitting_route_c import feature_schema_hash
+from market_service.nooa_harness.inference.tooling import tools_forward
+
+SYMBOL = "BTCUSDT"
+VENUE = "spot"
+TICK = Decimal("0.01")
+
+
+def _quote(
+    update_id: int, ts: int, bid_qty: str, *, bid: str = "100",
+    ask: str = "102", ask_qty: str = "2",
+) -> fm.BestQuoteState:
+    return fm.BestQuoteState(
+        symbol=SYMBOL, venue=VENUE, update_id=update_id, exchange_ts_ms=ts,
+        received_ts_ms=ts, bid_price=Decimal(bid), bid_qty=Decimal(bid_qty),
+        ask_price=Decimal(ask), ask_qty=Decimal(ask_qty),
+    )
+
+
+def _events(*quotes: fm.BestQuoteState) -> list[fm.OrderBookEvent]:
+    return [fm.OrderBookEvent(prev, curr, fm.event_contribution(prev, curr))
+            for prev, curr in zip(quotes, quotes[1:])]
+
+
+def _regression_tape() -> list[fm.OrderBookEvent]:
+    # +1 at the anchor, then +30 when both prices rise 5.5s later.
+    return _events(
+        _quote(1, 10_100, "1"),
+        _quote(2, 11_000, "2"),
+        _quote(3, 16_500, "28", bid="100.01", ask="102.01"),
+    )
+
+
+def _replay(events, *, intervals=None, spans=None):
+    if intervals is None:
+        intervals = fm.replay_intervals(events, interval_ms=10_000)
+    return fm.replay_forward_window(
+        events, intervals, symbol=SYMBOL, venue=VENUE, tick_size=TICK,
+        window_start_ms=events[0].current.exchange_ts_ms,
+        window_end_ms=events[-1].current.exchange_ts_ms, degraded_spans=spans,
+    )
+
+
+def test_future_quote_changes_label_and_closed_interval_not_anchor_vector():
+    tape = _regression_tape()
+    prefix, _, prefix_pairs, _ = _replay(tape[:1])
+    full, _, full_pairs, _ = _replay(tape)
+
+    assert full[0].to_dict() == prefix[0].to_dict()
+    assert full[0].fields["ofi_10s"] == "1"
+    assert full[0].fields["ad_10s"] == "2"
+    assert full[1].fields["ofi_10s"] == "31"
+    assert full[1].fields["ad_10s"] == "8.5"
+    assert prefix_pairs[0].excluded[5_000] == "end_of_window"
+    assert full_pairs[0].y_ticks[5_000] == "1"
+    assert full_pairs[0].price_source == "microstructure_mid"
+    assert full_pairs[0].x == full[0]
+
+    # Legacy A/B still see closed-interval OFI/AD and their frozen estimator.
+    (closed,) = fm.replay_intervals(tape, interval_ms=10_000)
+    assert (closed.ofi, closed.average_depth) == (Decimal(31), Decimal("8.5"))
+    assert closed.depth_estimator == "event_mean_best_bid_ask_v1"
+
+
+def test_every_prefix_is_stable_across_ties_and_bucket_boundaries():
+    # The first quote is only transition context outside the sliced window;
+    # it does not count as a depth sample. The 20_000 event starts a new bucket.
+    tape = _events(
+        _quote(1, 10_100, "1"),
+        _quote(2, 11_000, "2"),
+        _quote(3, 11_000, "4"),
+        _quote(4, 19_999, "28", bid="100.01", ask="102.01"),
+        _quote(5, 20_000, "29", bid="100.01", ask="102.01"),
+        _quote(6, 20_500, "28", bid="100.01", ask="102.01"),
+    )
+    full, _, _, _ = _replay(tape)
+    for index in range(1, len(tape) + 1):
+        prefix, _, prefix_pairs, _ = _replay(tape[:index])
+        assert prefix == full[:index]
+        assert [pair.x for pair in prefix_pairs] == prefix
+
+    assert [v.fields["ofi_10s"] for v in full] == ["1", "3", "33", "1", "0"]
+    assert [Decimal(v.fields["ad_10s"]) for v in full] == [
+        Decimal(2), Decimal("2.5"), Decimal(20) / 3, Decimal("15.5"), Decimal("15.25"),
+    ]
+    assert full[0].def_versions["ofi_10s"] == "interval_ofi_prefix_reset-v3"
+    assert full[0].def_versions["ad_10s"] == "event_mean_best_bid_ask_prefix_reset_v2"
+    legacy_defs = dict(full[0].def_versions, ofi_10s="interval_ofi-v2",
+                       ad_10s="event_mean_best_bid_ask_v1")
+    assert full[0].feature_schema_hash != feature_schema_hash(
+        vector_version=full[0].vector_version, feature_keys=full[0].feature_keys,
+        def_versions=legacy_defs,
+    )
+
+
+def test_out_of_order_tape_does_not_expose_a_later_exchange_timestamp():
+    tape = _regression_tape()
+    ordered, _, _, _ = _replay(tape)
+    unordered, _, _, _ = _replay(tape[::-1])
+    # Event-time features are calculated as of the anchor, but vector output
+    # remains aligned with the supplied tape order.
+    assert unordered == ordered[::-1]
+
+
+def test_quality_spans_stay_window_scoped():
+    tape = _events(
+        _quote(0, 10_000, "1"), _quote(1, 11_000, "2"), _quote(2, 12_000, "3"),
+        _quote(3, 13_000, "4"), _quote(4, 16_000, "5"), _quote(5, 17_000, "6"),
+    )
+    tape[1] = replace(tape[1], source_quality="sequence_gap")
+    spans = [
+        {"start_ts_ms": 1_000, "end_ts_ms": 2_000, "quality": "old_gap"},
+        {"start_ts_ms": 13_500, "end_ts_ms": 15_000, "quality": "capture_gap"},
+    ]
+    vectors, _, pairs, log = _replay(tape, spans=spans)
+    assert vectors[0].quality == "exact_feed"
+    assert vectors[1].quality == "sequence_gap"
+    assert pairs[0].y_ticks[1_000] == "0"  # touching a span start is not crossing it
+    assert pairs[0].excluded[5_000] == "capture_gap"
+    assert pairs[1].excluded[1_000] == "sequence_gap"
+    assert pairs[3].y_ticks[1_000] == "0"  # recovered; old spans don't poison the window
+    assert pairs[4].excluded[1_000] == "end_of_window"
+    assert log["excluded_total"] == sum(len(pair.excluded) for pair in pairs)
+
+
+def test_future_degradation_cannot_regrade_anchor_and_recovery_restarts_prefix():
+    tape = _regression_tape()
+    tape[-1] = replace(tape[-1], source_quality="sequence_gap")
+    tape.extend(_events(
+        tape[-1].current,
+        _quote(4, 17_000, "30", bid="100.01", ask="102.01"),
+        _quote(5, 18_000, "31", bid="100.01", ask="102.01"),
+    ))
+    (interval,) = fm.replay_intervals(tape, interval_ms=10_000)
+    spans = [{"start_ts_ms": 15_000, "end_ts_ms": 17_000, "quality": "capture_gap"}]
+    prefix, _, _, _ = _replay(tape[:1])
+    # Some callers can supply closed bucket metadata that summarizes future
+    # degradation. It is not an event-time input, including field presence.
+    full, _, pairs, _ = _replay(tape, intervals=[replace(
+        interval, quality="insufficient", average_depth=None,
+    )], spans=spans)
+    absent, _, _, _ = _replay(tape, intervals=[])
+    assert full[0].to_dict() == prefix[0].to_dict()
+    assert full == absent
+    assert pairs[0].excluded[5_000] == "capture_gap"
+    assert full[1].quality == "sequence_gap"
+    assert "ofi_10s" not in full[1].fields and "ad_10s" not in full[1].fields
+    assert full[2].quality == "exact_feed"
+    assert full[2].fields["ofi_10s"] == "2"
+    assert full[2].fields["ad_10s"] == "16"
+    assert pairs[2].y_ticks[1_000] == "0"
+    assert full[3].fields["ofi_10s"] == "3"
+    assert full[3].fields["ad_10s"] == "16.25"
+
+
+class _Store:
+    def __init__(self, events):
+        self.rows = [event.to_dict() for event in events]
+
+    async def read(self, namespace, **kwargs):
+        return self.rows if namespace == "micro.events" else []
+
+
+class _Postgres:
+    def __init__(self, events):
+        self.rows = [event.to_dict() for event in events]
+
+    async def latest_microstructure_tape_ts(self, symbol, venue):
+        return self.rows[-1]["current"]["exchange_ts_ms"]
+
+    async def read_microstructure_tape_events(self, symbol, venue):
+        return self.rows
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_join_tool_prefix_and_latest_feature_agree(durable):
+    tape = _regression_tape()
+    tape[-1] = replace(tape[-1], source_quality="sequence_gap")
+    pg = _Postgres(tape[:1]) if durable else None
+
+    async def check():
+        prefix, _ = await tools_forward.dispatch_calc_forward_join(
+            _Store(tape[:1]), SYMBOL, VENUE, postgres=pg,
+        )
+        full, _ = await tools_forward.dispatch_calc_forward_join(
+            _Store(tape), SYMBOL, VENUE, postgres=pg,
+        )
+        current, _ = await tools_forward.dispatch_calc_feature_build(
+            _Store(tape), SYMBOL, VENUE, postgres=pg,
+        )
+        assert prefix["sample"][0]["x"] == full["sample"][0]["x"]
+        assert full["sample"][0]["x"]["fields"]["ofi_10s"] == "1"
+        assert current == full["sample"][-1]["x"]
+        assert full["n_pairs"] == 2
+
+    asyncio.run(check())
+
+
+def test_join_tool_keeps_requested_window_bounds_inside_a_bucket():
+    tape = _events(
+        _quote(0, 10_000, "1"), _quote(1, 11_000, "2"), _quote(2, 11_100, "4"),
+        _quote(3, 71_100, "5"),
+    )
+    joined, _ = asyncio.run(tools_forward.dispatch_calc_forward_join(
+        _Store(tape), SYMBOL, VENUE, window_minutes=1,
+    ))
+    xs = [pair["x"] for pair in joined["sample"]]
+    assert [x["ts_ms"] for x in xs] == [11_100, 71_100]
+    assert xs[0]["fields"]["ofi_10s"] == "2"
+    assert xs[0]["fields"]["ad_10s"] == "3"
+
+
+def test_fit_and_distribution_tools_share_causal_schema():
+    quotes = []
+    for i in range(120):
+        mid = Decimal(100) + Decimal(i * i * 17 % 41) * TICK
+        half = Decimal(1 + i * 13 % 6) * TICK
+        quotes.append(_quote(
+            i, 11_000 + i * 1_000, str(Decimal(1 + i * i * 19 % 71) / 10),
+            bid=str(mid - half), ask=str(mid + half),
+            ask_qty=str(Decimal(1 + (i * 37 + i * i * 7) % 97) / 10),
+        ))
+    store = _Store(_events(*quotes))
+
+    async def check():
+        fit, _ = await tools_forward.dispatch_calc_forward_fit(store, SYMBOL, VENUE)
+        feature, _ = await tools_forward.dispatch_calc_feature_build(store, SYMBOL, VENUE)
+        dist, _ = await tools_forward.dispatch_calc_forward_distribution(store, SYMBOL, VENUE)
+
+        assert fit["status"] in ("provisional", "validated")
+        assert fit["feature_schema_hash"] == feature["feature_schema_hash"]
+        assert fit["feature_definition_versions"] == feature["def_versions"]
+        assert dist["fit_id"] == fit["fit_id"]
+        assert dist["expected_ticks"] is not None
+
+        x = fm.FeatureVector.from_dict(feature)
+        legacy_defs = dict(x.def_versions, ofi_10s="interval_ofi-v2",
+                           ad_10s="event_mean_best_bid_ask_v1")
+        legacy_fit = replace(
+            fm.ForwardFit.from_dict(fit), feature_definition_versions=legacy_defs,
+            feature_schema_hash=feature_schema_hash(
+                vector_version=x.vector_version, feature_keys=x.feature_keys,
+                def_versions=legacy_defs,
+            ),
+        )
+        with pytest.raises(ValueError, match="feature schema hash mismatch"):
+            fm.predict_distribution(legacy_fit, x)
+
+    asyncio.run(check())

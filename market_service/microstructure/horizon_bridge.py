@@ -47,7 +47,7 @@ from market_service.runtime.horizons import LONG_HORIZON_ORDER, NATIVE_HORIZON_O
 NATIVE_HORIZONS_MS: tuple[int, ...] = NATIVE_HORIZON_ORDER
 LONG_HORIZONS_MS: tuple[int, ...] = LONG_HORIZON_ORDER
 
-BRIDGE_MODEL_VERSION = "forward-ols-v2+long-bridge-v1"
+BRIDGE_MODEL_SUFFIX = "+long-bridge-v2"
 BRIDGE_METHOD = "native-bridge-v1"
 BRIDGE_ASSUMPTIONS: dict[str, Any] = {
     "sigma_scaling": "sqrt(H/h0) — diffusive",
@@ -155,12 +155,20 @@ def bridge_forward_fit(fit: ForwardFit, horizon_ms: int) -> ForwardFit:
         "sigma_scale": format(sigma_scale, "f"),
         "skill_decay": format(skill_decay, "f"),
         "assumptions": dict(BRIDGE_ASSUMPTIONS),
+        "source_oos": {
+            "fit_id": fit.fit_id, "split_method": fit.split_method,
+            "oos_cutoff_ts_ms": fit.oos_cutoff_ts_ms,
+            "n_train": fit.n_train, "n_oos": fit.n_oos,
+            "n_train_purged": fit.n_train_purged,
+            "n_train_unresolved": fit.n_train_unresolved, "n_oos_unresolved": fit.n_oos_unresolved,
+            "oos_r2": fit.oos_r2, "baseline_oos_r2": fit.baseline_oos_r2,
+        },
     }
     return replace(
         fit,
         horizon_ms=horizon_ms,
         fit_id=f"{fit.fit_id}+bridge{horizon_ms}",
-        model_version=BRIDGE_MODEL_VERSION,
+        model_version=fit.model_version + BRIDGE_MODEL_SUFFIX,
         betas=dict(fit.betas),  # drift expectation carried unchanged
         stderr={k: _scale(v, sigma_scale) for k, v in fit.stderr.items()},
         resid_std=_scale(fit.resid_std, sigma_scale),
@@ -168,5 +176,11 @@ def bridge_forward_fit(fit: ForwardFit, horizon_ms: int) -> ForwardFit:
         status=status,
         estimation_status="extrapolated",
         validation_status="extrapolated",
+        probability_status="refused",
+        n_train=0, n_oos=0, split_method="", oos_cut=0, oos_cutoff_ts_ms=None,
+        n_train_purged=0, n_train_unresolved=0, n_oos_unresolved=0,
+        train_r2=None, oos_r2=None, oos_mae=None, oos_rmse=None,
+        baseline_oos_r2=None, baseline_oos_mae=None, comparator={},
+        oos_betas={}, oos_resid_std=None,
         bridge=bridge_block,
     )

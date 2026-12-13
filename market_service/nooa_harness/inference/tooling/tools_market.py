@@ -10,6 +10,7 @@ from market_service.runtime.scope import CANONICAL_VENUE
 
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 from .registry import _bounded
+from .replay_adapter import REPLAY_NAMESPACES, read_replay_namespace, replay_tape_provenance
 
 import market_service.microstructure as fitting
 
@@ -19,7 +20,7 @@ log = logging.getLogger(__name__)
 async def dispatch_ns_read(
     store: RedisRuntimeStore, symbol: str, *, namespace: str,
     venue: str = "futures", count: int | None = None,
-    newest_first: bool = True,
+    newest_first: bool = True, postgres: Any | None = None,
 ) -> tuple[Any | None, dict[str, Any]]:
     """Tool: ns.read — one namespace-addressed read over the singular store.
 
@@ -68,12 +69,19 @@ async def dispatch_ns_read(
             ids["venue"] = venue
         key = store.key(namespace, **ids)
         as_of_ms = int(time.time() * 1000)
-        if spec.kind == "stream":
-            rows = await store.read(
-                namespace, ids=ids, count=count or 200,
-                newest_first=newest_first,
+        if namespace in REPLAY_NAMESPACES:
+            value = await read_replay_namespace(
+                store, namespace, symbol=sym, venue=venue, count=count or 200,
+                newest_first=newest_first, postgres=postgres,
             )
-            rows = _bounded(rows, count or 200)
+            provenance = replay_tape_provenance(store, sym, venue)
+        else:
+            value = await store.read(namespace, ids=ids, **({
+                "count": count or 200, "newest_first": newest_first,
+            } if spec.kind == "stream" else {}))
+            provenance = {}
+        if spec.kind == "stream":
+            rows = _bounded(value, count or 200)
             head = rows[0] if rows else None
             age_ms = read_paths._age_ms(
                 next((head.get(f) for f in spec.age_fields
@@ -83,24 +91,24 @@ async def dispatch_ns_read(
                 return None, capability_log_entry(
                     cap.name, scope, "ok",
                     detail={"status": "empty", "key": key,
-                            "namespace": namespace, "venue": venue},
+                            "namespace": namespace, "venue": venue, **provenance},
                 )
             return read_paths.json_safe({
                 "tool": "ns.read", "namespace": namespace, "symbol": sym,
                 "venue": venue, "key": key, "source": "redis-live",
                 "as_of_ms": as_of_ms, "status": "ok", "age_ms": age_ms,
-                "data": rows,
+                "data": rows, **provenance,
             }), capability_log_entry(
                 cap.name, scope, "ok",
                 detail={"status": "ok", "namespace": namespace,
-                        "key": key, "rows": len(rows)},
+                        "key": key, "rows": len(rows), **provenance},
             )
-        payload = await store.read(namespace, ids=ids)
+        payload = value
         if payload is None:
             return None, capability_log_entry(
                 cap.name, scope, "ok",
                 detail={"status": "empty", "key": key,
-                        "namespace": namespace, "venue": venue},
+                        "namespace": namespace, "venue": venue, **provenance},
             )
         age_ms = None
         if isinstance(payload, dict):
@@ -114,10 +122,10 @@ async def dispatch_ns_read(
             "tool": "ns.read", "namespace": namespace, "symbol": sym,
             "venue": venue, "key": key, "source": "redis-live",
             "as_of_ms": as_of_ms, "status": "ok", "age_ms": age_ms,
-            "data": payload,
+            "data": payload, **provenance,
         }), capability_log_entry(
             cap.name, scope, "ok",
-            detail={"status": "ok", "namespace": namespace, "key": key},
+            detail={"status": "ok", "namespace": namespace, "key": key, **provenance},
         )
     except CapabilityDenied as exc:
         return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))

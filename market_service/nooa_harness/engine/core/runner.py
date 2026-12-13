@@ -198,6 +198,8 @@ async def narrate_cycle(
     on ``deterministic_state["scenario"]`` and echoed in the prompt so
     Phase 3 semantics can evaluate it via ``calc.scenario.evaluate``.
     """
+    from ...inference.tooling.replay_adapter import cycle_replay_tape
+
     # Phase S-1: the stage order IS OUTER_SEQUENCE — the loop below is the
     # only traversal. Stage wrappers call through the module attributes so
     # the core.wake/core.gather spy seams survive. The GovernanceDenied
@@ -206,13 +208,14 @@ async def narrate_cycle(
     st: Any = None
     completed: Any = None
     try:
-        for receipt in OUTER_SEQUENCE:
-            st, ctx, completed = await _STAGE_RUNNERS[receipt.name](
-                engine, ctx, st, wake, wake_meta, task, scenario,
-            )
-            if completed is not None:
-                return await _mirror_cycle(engine, ctx, completed)
-        return await _mirror_cycle(engine, ctx, completed)
+        async with cycle_replay_tape():
+            for receipt in OUTER_SEQUENCE:
+                st, ctx, completed = await _STAGE_RUNNERS[receipt.name](
+                    engine, ctx, st, wake, wake_meta, task, scenario,
+                )
+                if completed is not None:
+                    return await _mirror_cycle(engine, ctx, completed)
+            return await _mirror_cycle(engine, ctx, completed)
     except context.GovernanceDenied as exc:
         # --- ORCHESTRATION MEMBRANE (governance → runner) ---
         # A governance denial is an infrastructure/contract failure, not

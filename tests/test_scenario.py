@@ -191,8 +191,8 @@ class ScenarioSemanticsTests(unittest.TestCase):
             accumulated={"calc.scenario.evaluate": {
                 "exceedance": "0", "required_ofi": "50000"},
                 "calc.forward.distribution": {
-                    "expected_delta": "-5.2", "pi_95_lo": "-9.1",
-                    "pi_95_hi": "-1.3", "p_ge_zero": "0.02"}})
+                    "expected_ticks": "-5.2", "interval_lo_95": "-9.1",
+                    "interval_hi_95": "-1.3", "p_positive": "0.02"}})
         self.assertTrue(passed, missing)
 
     def test_scenario_absent_unchanged(self):
@@ -206,8 +206,8 @@ class ScenarioSemanticsTests(unittest.TestCase):
             accumulated={"calc.scenario.evaluate": {
                 "exceedance": "0", "required_ofi": "50000"},
                 "calc.forward.distribution": {
-                    "expected_delta": "-5.2", "pi_95_lo": "-9.1",
-                    "pi_95_hi": "-1.3", "p_ge_zero": "0.02"}})
+                    "expected_ticks": "-5.2", "interval_lo_95": "-9.1",
+                    "interval_hi_95": "-1.3", "p_positive": "0.02"}})
         self.assertTrue(passed, missing)
 
     def test_scenario_missing_block_and_h1(self):

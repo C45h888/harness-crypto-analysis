@@ -1158,8 +1158,12 @@ def compose_forced_final_prompt(
         'Return one JSON object inside a single ```json fence: {phase: "P6", summary, evidence, '
         "confidence, limitations, model_separation, hypothesis, hypothesis_probabilities, scenario, "
         'tool_calls: []}. No prose, draft objects, or examples outside the fence. '
-        'Use 3–6 exact scalar citations total. If calibration is refused, leave both p values null; '
-        'cite a test result as a test statistic, not a posterior. Keep the summary to one short paragraph.'
+        'Use 3–6 exact scalar citations total. Interpret point estimates, intervals and calibration separately; '
+        'cite the fit ID when comparing model outputs and compare skill to the corresponding baseline. '
+        'If calibration is refused, leave both p values null; cite the one-sided test only as a test of '
+        'mean forward move at mean X, never as a posterior or evidence of a flat market. '
+        'When comparison is present, discuss its measured counts or explicitly say not tested and why. '
+        'Exclusions over all horizons are not five-second exclusions.'
     )
 
 
@@ -1213,43 +1217,24 @@ def compose_answer_prompt(
     frame_block: str = "",
     memory_block: str = "",
 ) -> str:
-    """The canonical ANSWER verbalization turn — the agent speaks finally.
-
-    Sent once per authored cycle, AFTER the deterministic foundation is
-    complete (validation verdict derived, evidence assembled + corrected,
-    output gate ruled, correction spent). The agent verbalizes its prose IN
-    LIGHT OF the gate verdict it can now see — reword, never re-decide:
-    only prose fields are accepted downstream (summary, model_separation,
-    limitations); confidence and the scenario statement stay frozen; every gate-data side
-    (choice, verdicts, citations, values) stays frozen as founded. The
-    engine never rewrites words: a transport/parse failure falls back to
-    the foundation render, flagged. Pure.
-    """
+    """Let the final model turn prioritize verified claims, not change their facts."""
     bounded = _bounded_prompt_json(
         material, 12_000,
-        priority=("gate_status", "gate_reasons", "engine_verdict", "verdict_reason",
-                  "engine_findings", "conformance", "adjudication", "scenario", "task"),
+        priority=("prose_catalog", "task", "gate_status", "gate_reasons", "engine_verdict",
+                  "verdict_reason", "engine_findings", "conformance", "adjudication", "scenario"),
     )
     return (
-        "ANSWER TURN — the deterministic foundation below is complete and "
-        "FROZEN: the gate has ruled (the engine verdict names its reading "
-        "of this cycle), the evidence values are store-corrected, the "
-        "adjudicated choice is carried. Speak your answer FROM it: reword "
-        "your prose so it reads honestly beside the verdict — never re-decide "
-        "the choice, never restate the verdict as your own, never move a "
-        "number. An omission ships as omission; do not fill what you did "
-        "not author. The ENGINE FINDINGS block below is recorded truth "
-        "(validation findings, chain gaps, salvaged/dropped evidence): "
-        "reword each item into your limitations — never omit one. "
+        "ANSWER TURN — the deterministic foundation is complete and FROZEN. "
+        "Choose and order claims that answer the requested question. Distinguish tape observations, "
+        "model estimates and the evidence that would resolve uncertainty. Do not write or alter claims. "
         f"{tool_policy_sentence('answer')}.\n\n"
-        "GATED FOUNDATION (read-only — verbalize from this, never against it):\n"
+        "GATED FOUNDATION and prose_catalog (read-only — verbalize from this, never against it):\n"
         f"{bounded}\n\n"
         f"{frame_block}"
         f"{memory_block}"
-        "Return ONE JSON object with EXACTLY {phase: \"P6\", summary, "
-        "model_separation, limitations, tool_calls: []}. The summary must be "
-        "at least 80 characters, explain what the fits show and why it matters, "
-        "and not change the frozen confidence or scenario statement. No prose before or after it."
+        "Return one JSON object {\"phase\":\"P6\",\"summary_claims\":[...],\"limitation_claims\":[...],\"tool_calls\":[]}. "
+        "Use 1–4 IDs from prose_catalog.summary_claims, in answer order; use at most 4 IDs "
+        "from prose_catalog.limitation_claims. Return IDs only, not the sentences or any new prose."
     )
 
 

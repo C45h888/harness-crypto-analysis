@@ -390,7 +390,8 @@ class EngineCycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(meta["phase_coverage"][phase], phase)
         self.assertEqual(artifact.status, "provisional")
         self.assertIsNotNone(artifact.interpretation)
-        self.assertIn("beta", artifact.interpretation["summary"].lower() or "x")
+        self.assertIn("forward fit", artifact.interpretation["summary"])
+        self.assertIn("engine verdict is inconclusive", artifact.interpretation["summary"])
         # capability_log: wake + capture + fit + tool round
         capabilities = [entry["capability"] for entry in artifact.run_record["capability_log"]]
         self.assertIn("engine.wake", capabilities)

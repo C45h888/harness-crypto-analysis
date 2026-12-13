@@ -18,18 +18,13 @@ from market_service.nooa_harness.engine import core
 FIXTURE = Path(__file__).with_name("fixtures") / "cycle_characterization.json"
 
 #: The canonical answer-turn response pinned by the fixture: the agent
-#: speaks finally FROM the gated foundation (reword, never re-decide).
+#: selects the order of verified claims without changing their facts.
 #: Cases that ship an authored output script it as their last turn; the
 #: fallback path is pinned separately by the output-authoring suite.
 _ANSWER_PIN = json.dumps({
     "phase": "P6",
-    "summary": ("OFI tape stays one-sided into the close and depth absorbs "
-                "the aggression, so the distribution keeps pointing up — "
-                "held as the gate's diagnostic reading, never a shortcut."),
-    "scenario_rationale": "no scenario was bound this cycle",
-    "model_separation": "nu*OFI stays heteroskedastic; never merged.",
-    "limitations": ["synthetic window"],
-    "confidence": "medium",
+    "summary_claims": ["tape", "gate"],
+    "limitation_claims": [],
     "tool_calls": [],
 })
 
@@ -117,12 +112,12 @@ async def capture(case, stage_trace=None):
         elif name == "calc.forward.join":
             result = {"n_pairs": 20, "exclusion_log": {}, "sample": []}
         elif name == "calc.forward.fit":
-            result = {"status": "validated", "r2": "0.31", "train_n": 100,
-                      "horizon_ms": 5000}
+            result = {"status": "validated", "fit_id": "fwd-fixture", "n_obs": 100,
+                      "oos_r2": "0.31", "baseline_oos_r2": "0.28", "horizon_ms": 5000}
         elif name == "calc.forward.distribution":
-            result = {"horizon_ms": 5000, "expected_delta": "0.5",
-                      "pi_95_lo": "-1.0", "pi_95_hi": "2.0",
-                      "status": "validated"}
+            result = {"horizon_ms": 5000, "fit_id": "fwd-fixture", "expected_ticks": "0.5",
+                      "interval_lo_95": "-1.0", "interval_hi_95": "2.0",
+                      "probability_status": "refused", "probability_reason": "reliability_gate_failed"}
         elif name == "calc.decay.report":
             result = {"finalized_horizons": [5000]}
         elif name == "calc.forward.scenario":

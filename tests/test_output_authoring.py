@@ -27,7 +27,6 @@ from tests.test_engine import (
     _engine,
     _staged_narration,
     _track_tools,
-    _STAGED_SUMMARY,
     _TRACK_ASSEMBLE,
     _TRACK_DISCIPLINE,
     _TRACK_FORECAST,
@@ -272,8 +271,25 @@ _BAD_DERIVE = json.dumps({
 })
 
 
+_CHECKED_SUMMARY = (
+    "The data gate is provisional. The recorded evidence does not establish "
+    "the authored hypothesis; the engine verdict is inconclusive."
+)
+_EXACT_OFI = {
+    "path": "calc.ofi.intervals → [0].ofi", "value": "5",
+    "interpretation": "The signed order-flow imbalance for the first interval.",
+}
+
+
+def _exact_derive():
+    turn = json.loads(_staged_narration("P6", final=True))
+    turn["summary"] = _CHECKED_SUMMARY
+    turn["evidence"].append(_EXACT_OFI.copy())
+    return json.dumps(turn)
+
+
 class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
-    async def test_flagged_ship_keeps_agent_words_and_honest_verdict(self):
+    async def test_flagged_ship_checks_agent_words_and_keeps_honest_verdict(self):
         engine, _s, _p, _m = _engine(llm_responses=[
             *_evidence_prefix(), *_walk_tail(),
             _collapse_turn(),          # valid collapse
@@ -283,11 +299,12 @@ class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
         artifact, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="flagged ship walk")
         self.assertEqual(meta.get("terminal"), "settled")
-        # The agent's words SHIP as authored — never replaced by older turns.
-        self.assertEqual(artifact.interpretation.get("summary"),
-                         "Short derived summary.")
+        # The ungrounded draft is withheld without swapping in older prose;
+        # the fallback uses the real tape even though the citation gate failed.
+        self.assertIn("mean depth 15", artifact.interpretation["summary"])
+        self.assertNotIn("Short derived summary", artifact.answer_text)
         self.assertEqual(artifact.interpretation.get("evidence"), [])
-        # The verdict describes the object that shipped.
+        # The failed authorship gate and subsequent fallback are both recorded.
         fv = meta.get("final_validation") or {}
         self.assertFalse(fv.get("passed"))
         self.assertTrue(any("summary" in m for m in fv.get("missing") or []))
@@ -301,7 +318,7 @@ class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
             *_evidence_prefix(), *_walk_tail(),
             _collapse_turn(),
             _BAD_DERIVE,                    # hard misses → correction turn
-            _staged_narration("P6", final=True),   # the agent fixes its output
+            _exact_derive(),                # the agent fixes its output
         ])
         artifact, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="correction walk")
@@ -309,13 +326,11 @@ class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
         fv = meta.get("final_validation") or {}
         self.assertTrue(fv.get("passed"), fv)
         self.assertTrue(fv.get("correction_used"))
-        self.assertEqual(artifact.interpretation.get("summary"), _STAGED_SUMMARY)
-        # The fake tape has multiple OFI intervals. A citation with no index
-        # must not be carried as a numeric reading; the exact beta remains.
-        self.assertTrue(any("price_impact_fit.beta" in row["path"]
-                            for row in artifact.interpretation["evidence"]))
-        self.assertNotIn("calc.ofi.intervals → ofi", [row["path"]
-                                                      for row in artifact.interpretation["evidence"]])
+        self.assertEqual(artifact.interpretation["summary"], _CHECKED_SUMMARY)
+        # The fake tape has multiple intervals. The explicitly indexed OFI
+        # survives; neither an ambiguous series nor an absent state leaf does.
+        citations = {row["path"]: row["value"] for row in artifact.interpretation["evidence"]}
+        self.assertEqual(citations, {_EXACT_OFI["path"]: _EXACT_OFI["value"]})
         conf = artifact.run_record["deterministic_state"].get("conformance") or {}
         self.assertTrue(conf.get("correction_used"))
 
@@ -341,25 +356,22 @@ class AuthoredShipWalkTests(unittest.IsolatedAsyncioTestCase):
             validated, _track_tools(*_TRACK_DISCIPLINE), validated,
             _collapse_turn(), json.dumps(derive),  # DERIVE drops only the directive
             validated,  # bounded correction restores the agent-written evidence
-            json.dumps({"summary": derive["summary"]}),
+            json.dumps({"summary_claims": ["tape"]}),
         ])
         artifact, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="Can the price hit target 101.50 in 5s?",
         )
         self.assertTrue(meta["final_validation"]["passed"], meta["final_validation"])
         self.assertTrue(meta["final_validation"]["correction_used"])
-        self.assertEqual(artifact.answer["gate_data"]["directive"]["answer"], [directive])
+        citation, = artifact.answer["gate_data"]["directive"]["answer"]
+        self.assertEqual((citation["path"], citation["value"]), (directive["path"], directive["value"]))
         self.assertEqual(artifact.answer["conformance"]["terminal"], "settled")
 
 
 _ANSWER_TURN = json.dumps({
     "phase": "P6",
-    "summary": ("Flow stays one-sided into the close and depth absorbs the "
-                "aggression, so the distribution keeps pointing up — held as "
-                "the gate's inconclusive diagnostic, never a shortcut."),
-    "scenario_rationale": "no scenario was bound this cycle",
-    "model_separation": "nu*OFI stays heteroskedastic; never merged.",
-    "limitations": ["synthetic window", "single-venue read"],
+    "summary_claims": ["tape"],
+    "limitation_claims": ["scope"],
     "confidence": "high",
     "tool_calls": [{"name": "calc.ofi.intervals", "args": {}}],
 })
@@ -370,7 +382,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         engine, _s, _p, _m = _engine(llm_responses=[
             *_evidence_prefix(), *_walk_tail(),
             _collapse_turn(),
-            _staged_narration("P6", final=True),
+            _exact_derive(),
             *extra_responses,
         ])
         return await engine.narrate_cycle(
@@ -380,10 +392,9 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         artifact, meta = await self._walk(_ANSWER_TURN)
         self.assertEqual(meta.get("terminal"), "settled")
         # prose verbalized in light of the gate …
-        self.assertIn("keeps pointing up",
-                      artifact.interpretation.get("summary"))
-        self.assertIn("single-venue read",
-                      artifact.interpretation.get("limitations"))
+        self.assertIn("mean depth 15", artifact.interpretation["summary"])
+        self.assertEqual(len(artifact.interpretation["limitations"]), 1)
+        self.assertIn("instrument, venue and observed window", artifact.interpretation["limitations"][0])
         self.assertEqual(artifact.interpretation.get("confidence"), "medium")  # rewrite cannot raise it
         # … gate data frozen as founded (choice never re-decided, tool
         # calls from the turn dropped, numbers untouched).
@@ -393,7 +404,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fv.get("answer_turn"), "verbalized")
         conf = artifact.run_record["deterministic_state"].get("conformance") or {}
         self.assertIsNone(conf.get("answer_fallback"))
-        self.assertIn("keeps pointing up", meta.get("answer"))
+        self.assertIn("mean depth 15", meta["answer"])
         self.assertIn("engine verdict:", meta.get("answer"))
 
     async def test_unparseable_answer_turn_falls_back_flagged(self):
@@ -401,8 +412,8 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         # delivery still settles; the ANSWER is honest about the fallback.
         self.assertEqual(meta.get("terminal"), "settled")
         self.assertIn("terminal: flagged", meta.get("answer"))
-        # foundation words ship; the fallback is on the record + footer.
-        self.assertEqual(artifact.interpretation.get("summary"), _STAGED_SUMMARY)
+        # The checked foundation ships; the fallback is on the record + footer.
+        self.assertEqual(artifact.interpretation.get("summary"), _CHECKED_SUMMARY)
         fv = meta.get("final_validation") or {}
         self.assertTrue(str(fv.get("answer_turn", "")).startswith("fallback:"))
         conf = artifact.run_record["deterministic_state"].get("conformance") or {}
@@ -416,7 +427,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         })
         artifact, meta = await self._walk(keep_turn)
         # field-level keep: foundation prose survives, turn still counts.
-        self.assertEqual(artifact.interpretation.get("summary"), _STAGED_SUMMARY)
+        self.assertEqual(artifact.interpretation.get("summary"), _CHECKED_SUMMARY)
         self.assertNotEqual(artifact.interpretation.get("limitations"), [])
         fv = meta.get("final_validation") or {}
         self.assertEqual(fv.get("answer_turn"), "verbalized")
@@ -425,12 +436,12 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_answer_turn_cannot_replace_valid_summary_with_stub(self):
         artifact, meta = await self._walk(json.dumps({"summary": "stub"}))
-        self.assertEqual(artifact.interpretation["summary"], _STAGED_SUMMARY)
+        self.assertEqual(artifact.interpretation["summary"], _CHECKED_SUMMARY)
         self.assertIn("summary", meta["final_validation"]["answer_turn"])
         self.assertEqual(artifact.answer["conformance"]["terminal"], "flagged")
 
     async def test_malformed_derive_is_flagged_without_crashing_placement(self):
-        derived = json.loads(_staged_narration("P6", final=True))
+        derived = json.loads(_exact_derive())
         derived.update(
             confidence={"wrong": "shape"},
             hypothesis_probabilities={"H0": [], "chosen": "H0"},
@@ -442,7 +453,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         ])
         artifact, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="malformed authored output")
-        self.assertEqual(artifact.interpretation["summary"], _STAGED_SUMMARY)
+        self.assertEqual(artifact.interpretation["summary"], _CHECKED_SUMMARY)
         self.assertIsNone(artifact.interpretation["confidence"])
         self.assertEqual(artifact.interpretation["hypothesis_probabilities"]["chosen"], "H0")
         self.assertEqual(artifact.interpretation["evidence"], [])
@@ -489,7 +500,7 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         from market_service.nooa_harness.engine import llm
 
         turns = iter([*_evidence_prefix(), *_walk_tail(), _collapse_turn(),
-                      _staged_narration("P6", final=True), _ANSWER_TURN])
+                      _exact_derive(), _ANSWER_TURN])
         requested_schemas = []
 
         async def acall(*, messages, max_tokens, output_model=None):
