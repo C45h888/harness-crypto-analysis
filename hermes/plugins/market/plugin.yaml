@@ -1,0 +1,11 @@
+name: market
+version: 1.0.0
+description: >
+  The runtime's declared read surface, as five tools. Every call goes to the
+  market probe over the internal toolplane network; this plugin holds no
+  Redis or Postgres credential and cannot reach either store. Contracts are
+  generated from the store's own declaration
+  (market_service.runtime.surface -> schemas.json), so a tool the probe does
+  not serve cannot be advertised here.
+author: crypto-ai-anal
+kind: standalone

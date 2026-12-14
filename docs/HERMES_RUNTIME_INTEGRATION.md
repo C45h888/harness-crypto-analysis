@@ -658,3 +658,55 @@ now verified rather than asserted.
 
 No plugin, no `market` toolset, no HERMES.md, no gateway. The agent can
 reach the probe's HTTP API but has no tool that calls it yet.
+
+---
+
+## 13. Phase 3 — the plugin (2026-12-14)
+
+The agent can now call the runtime. Verified through the model, not around it:
+
+```
+hermes -z "Call market_surface…"   ->  STATUS=ok READABLE=22 CLOSED=58
+hermes -z "Call market_snapshot…"  ->  AVAILABLE=14 PRICE=null
+```
+
+`PRICE=null` is the null discipline working: substrate planes are present,
+the derivatives/micro price sources are not, and the agent reports absence
+rather than inventing a number.
+
+### 13.1 What was added
+
+| Path | Role |
+|---|---|
+| `market_service/commands/probe_schema.py` | emits `schemas.json`; `--check` is the drift guard |
+| `market_service/runtime/surface.py` | adds `exposed` names — provider-safe, dot-free |
+| `hermes/plugins/market/plugin.yaml` | manifest (`kind: standalone`) |
+| `hermes/plugins/market/__init__.py` | stdlib client; five handlers; no repo imports, no credentials |
+| `hermes/plugins/market/schemas.json` | the contracts, generated from the declaration |
+| `hermes/render.py` | installs the plugin tree into `$HERMES_HOME/plugins` every boot |
+| `hermes/profile/config.yaml.tmpl` | `plugins.enabled: [market]`; toolsets `[market, web, memory]` |
+
+### 13.2 Findings
+
+1. **Dots are illegal in provider function names.** `market.read` is exposed
+   as `market_read`; OpenAI-compatible APIs accept `[A-Za-z0-9_-]` only. The
+   canonical dotted id stays the probe's contract and the plugin maps it in
+   one place. A test asserts the exposed names against that charset.
+2. **The registry calls `handler(args, **kwargs)` — positional.** A
+   `**kwargs`-only handler raised `takes 0 positional arguments but 1 was
+   given` on every call. This is the one bug that survived unit tests,
+   because the unit tests called the client directly instead of the handler.
+3. **The Dockerfile never copied `plugins/`.** `render.py` skipped the
+   missing directory silently, so the config enabled a plugin that was not
+   there. It now prints a loud warning when the tree is absent, and the
+   acceptance path exercises a real tool call.
+4. **Model tool-name guessing is a real failure mode.** The first live
+   attempt tried `market.surface`, `mcp__market__market_surface` and
+   `market__surface` — every form except the right one — and reported them
+   as "unknown". The tool list was correct; the doctrine layer (phase 4) has
+   to name the tools explicitly.
+
+### 13.3 What the agent still cannot do
+
+No terminal, no code execution, no file tools, no browser. The tool list is
+the capability list. The gateway is still absent by design.

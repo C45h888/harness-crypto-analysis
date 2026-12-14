@@ -294,11 +294,26 @@ _SERIES = {
 }
 
 
+def _exposed(name: str) -> str:
+    """Provider-safe function name.
+
+    OpenAI-compatible APIs accept ``[A-Za-z0-9_-]`` only, so ``market.read``
+    is exposed as ``market_read``. The canonical dotted id stays the probe's
+    contract; the plugin maps one to the other in one place.
+    """
+    return name.replace(".", "_")
+
+
 def tool_schemas() -> list[dict[str, Any]]:
-    """The five tool contracts the plugin registers (chart is deferred)."""
+    """The five tool contracts the plugin registers (chart is deferred).
+
+    ``name`` is the canonical id the probe dispatches on; ``exposed`` is what
+    the model calls.
+    """
     return [
         {
             "name": "market.surface",
+            "exposed": _exposed("market.surface"),
             "description": (
                 "The read declaration: every readable namespace and durable "
                 "series, and every closed one with the reason it is closed. "
@@ -309,6 +324,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "market.availability",
+            "exposed": _exposed("market.availability"),
             "description": (
                 "What is present and how stale, right now, per readable "
                 "namespace and per durable series. Use it to choose a read "
@@ -322,6 +338,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "market.snapshot",
+            "exposed": _exposed("market.snapshot"),
             "description": (
                 "The current picture for one symbol: a bounded scalar "
                 "projection of every readable Redis namespace with age_ms, "
@@ -336,6 +353,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "market.read",
+            "exposed": _exposed("market.read"),
             "description": (
                 "One declared Redis namespace, whole, bounded by the "
                 "response budget. Refuses an undeclared or closed namespace "
@@ -367,6 +385,7 @@ def tool_schemas() -> list[dict[str, Any]]:
         },
         {
             "name": "market.history",
+            "exposed": _exposed("market.history"),
             "description": (
                 "One durable Postgres series, newest first, bounded. The only "
                 "way to see what the system concluded or computed before now."

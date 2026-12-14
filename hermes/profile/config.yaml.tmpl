@@ -26,13 +26,22 @@ agent:
   # the model cannot act on is noise, so it is off.
   environment_probe: false
 
+skills:
+  # The read doctrine is part of the runtime contract, not optional help.
+  # Hermes resolves this name from $HERMES_HOME/skills after render.py copies
+  # the profile-owned skill into place.
+  auto_load: [market-doctrine]
+
+plugins:
+  # Plugins are opt-in: discovery finds the directory, this list loads it.
+  # `market` is the five declared read tools (see hermes/plugins/market).
+  enabled: [market]
+
 platform_toolsets:
-  # Phase 0: web only — enough to prove the shell and the model path without
-  # pretending a data surface exists. The `market` toolset is added in the
-  # same commit as the plugin; `telegram` stays inert until the gateway is
-  # wired on purpose.
-  cli: [web]
-  telegram: [web]
+  # The agent's whole capability set. No terminal, no code execution, no file
+  # tools: the tool list IS the boundary.
+  cli: [market, web, memory]
+  telegram: [market, web, memory, clarify]
 
 tool_output:
   max_bytes: 50000

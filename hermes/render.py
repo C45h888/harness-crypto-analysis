@@ -50,6 +50,12 @@ def _home() -> Path:
     return Path(os.environ.get("HERMES_HOME", "/opt/data"))
 
 
+def _plugins() -> Path:
+    """The plugin tree shipped beside the profile (or an explicit override)."""
+    override = os.environ.get("MARKET_PLUGINS_DIR")
+    return Path(override) if override else _profile().parent / "plugins"
+
+
 def substitute(text: str, *, source: str) -> str:
     """Resolve ${NAME} / ${NAME:-default}; fail loudly on an unset required one."""
 
@@ -122,6 +128,17 @@ def main() -> int:
     skills = profile / "skills"
     if skills.is_dir():
         _copy_tree(skills, home / "skills")
+
+    plugins = _plugins()
+    if plugins.is_dir():
+        # Hermes discovers `$HERMES_HOME/plugins/<name>` and loads it only when
+        # `plugins.enabled` names it — copied every boot so the repo wins.
+        _copy_tree(plugins, home / "plugins")
+    else:
+        # Not fatal (a profile may legitimately ship no plugins) but loud: the
+        # config above enables `market`, and a missing tree means the agent
+        # silently has no data tools.
+        print(f"render: WARNING no plugin tree at {plugins}", flush=True)
 
     if os.geteuid() == 0:
         uid = int(os.environ.get("HERMES_UID", "10000"))
