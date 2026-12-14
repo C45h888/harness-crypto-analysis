@@ -9,12 +9,15 @@ Package layout (no monolith):
 * ``stores`` — store construction + venue (one opener)
 * ``reads`` — async segment reads (warm / ledger / history / micro)
 * ``control`` — poller control plane
-* ``trigger`` — inference trigger (the ONLY write path)
-* ``cli`` — thin argparse adapter (flags → package → header)
-* ``manifest`` — describe() manifest (Hermes tool-manifest source)
 
-Boundary: reads never compute, never invoke workers; the trigger never
-reads raw state directly — it delegates to ``inference_runner``.
+Boundary: reads never compute, never invoke workers.
+
+The Hermes-facing shell-out adapter (``cli``), its tool manifest
+(``manifest``), and the CLI inference trigger (``trigger``) were pruned when
+the interaction surface moved to the runtime's native tool plane: the
+operator surface is ``nooa market …`` (``commands.nooa_cli_ext``), the agent
+surface is the probe (``runtime.probe``), and the two no longer share a
+second CLI.
 """
 
 from __future__ import annotations
@@ -22,20 +25,16 @@ from __future__ import annotations
 from market_service.interaction_plane import (
     budgets,
     control,
-    manifest,
     parsing,
     prompts,
     reads,
     segments,
     stores,
-    trigger,
 )
 from market_service.interaction_plane.budgets import (
     INTERACTION_PROMPT_VERSION,
     INTERACTION_SCHEMA_VERSION,
 )
-from market_service.interaction_plane.cli import build_parser, main
-from market_service.interaction_plane.manifest import describe
 from market_service.interaction_plane.parsing import empty_read, wrap_result
 from market_service.interaction_plane.prompts import (
     attach_header,
@@ -48,17 +47,12 @@ __all__ = [
     "attach_header",
     "budgets",
     "build_interaction_prompt",
-    "build_parser",
     "control",
-    "describe",
     "empty_read",
-    "main",
-    "manifest",
     "parsing",
     "prompts",
     "reads",
     "segments",
     "stores",
-    "trigger",
     "wrap_result",
 ]

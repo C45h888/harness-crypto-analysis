@@ -142,31 +142,5 @@ class DispatchToolTests(unittest.TestCase):
         self.assertEqual(audit["result"], "denied")
 
 
-class HarnessRoutingTests(unittest.TestCase):
-    def test_invoke_flag_is_gone_from_the_harness(self):
-        """The harness reads; it has no authority to fire a calculation.
-
-        Invocation lives with the inference plane, which requests it from the
-        calculation container (tests/test_dispatch_control_transport.py).
-        """
-        from market_service.commands.harness import build_parser
-        with self.assertRaises(SystemExit):
-            build_parser().parse_args(["SOLUSDT", "--invoke", "tape,density"])
-
-    @patch("market_service.interaction_plane.cli._read_substrates",
-           new_callable=AsyncMock)
-    def test_substrate_read_routes_to_handler(self, mock_read):
-        from market_service.commands.harness import main
-        mock_read.return_value = (
-            {"tool": "substrate.read", "status": "ok", "reason": None,
-             "data": {"symbol": "SOLUSDT", "substrates": {}},
-             "null_fields": [], "budget_receipt": {"truncated": False}},
-            "redis",
-        )
-        rc = main(["SOLUSDT", "--substrate-read"])
-        self.assertEqual(rc, 0)
-        mock_read.assert_awaited_once()
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

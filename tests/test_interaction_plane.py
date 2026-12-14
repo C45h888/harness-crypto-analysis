@@ -1,7 +1,11 @@
-"""Interaction-plane contract tests — shapes, budgets, prompts, manifest.
+"""Interaction-plane contract tests — shapes, budgets, prompts.
 
 No live Redis/Postgres/Binance: segment reads are mocked at the
-``interaction_plane.reads`` seam; parsing/prompts/manifest are pure.
+``interaction_plane.reads`` seam; parsing/prompts are pure.
+
+The Hermes shell-out adapter and its tool manifest were pruned; their
+tests went with them. What remains pins the envelope the operator CLI and
+the runtime probe both speak.
 """
 
 from __future__ import annotations
@@ -9,12 +13,10 @@ from __future__ import annotations
 import unittest
 
 from market_service.interaction_plane import (
-    budgets,
     parsing,
     prompts,
     segments,
 )
-from market_service.interaction_plane.manifest import describe
 
 
 class SegmentTableTests(unittest.TestCase):
@@ -87,30 +89,6 @@ class PromptHeaderTests(unittest.TestCase):
         self.assertEqual(out["interaction"]["segment"], "warm")
         self.assertIn("prompt", out["interaction"])
         self.assertEqual(out["a"], 1)
-
-
-class ManifestTests(unittest.TestCase):
-    def test_describe_lists_segments_modes_budgets(self):
-        manifest = describe()
-        self.assertIn("segments", manifest)
-        self.assertIn("modes", manifest)
-        self.assertIn("char_roofs", manifest)
-        self.assertIn("read_tools", manifest)
-        self.assertEqual(
-            manifest["interaction_version"], budgets.INTERACTION_SCHEMA_VERSION)
-
-
-class CliCompatTests(unittest.TestCase):
-    def test_parser_keeps_hermes_flags(self):
-        from market_service.interaction_plane.cli import build_parser
-
-        p = build_parser()
-        args = p.parse_args(["SOLUSDT", "--read", "--mode", "snapshot"])
-        self.assertTrue(args.read)
-        self.assertEqual(args.mode, "snapshot")
-        args = p.parse_args(["SOLUSDT", "--substrate-read", "--substrate", "tape"])
-        self.assertTrue(args.substrate_read)
-        self.assertIn("describe_interaction", vars(args))
 
 
 if __name__ == "__main__":

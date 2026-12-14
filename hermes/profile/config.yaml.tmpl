@@ -1,0 +1,40 @@
+# Hermes runtime shell — rendered by /opt/market/render.py at container start.
+#
+# Every value here is either a decision this repo owns or an env placeholder.
+# Secrets are NOT in this file: MINIMAX_API_KEY (and, later,
+# TELEGRAM_BOT_TOKEN) arrive as process env and Hermes reads them there.
+#
+# Placeholders are dollar-brace tokens: a bare token is required (rendering
+# fails if unset); a token with a ":-default" suffix falls back to the default.
+
+model:
+  # The runtime's interpretation model. M3.1 Flash is the cheap, fast tier;
+  # if tool selection degrades, swap to MiniMax-M3 here and nothing else.
+  default: ${HERMES_MODEL:-MiniMax-M3.1-Flash}
+  provider: ${HERMES_PROVIDER:-minimax}
+  # base_url is intentionally NOT set: Hermes' minimax provider resolves its
+  # own endpoint (and MINIMAX_BASE_URL overrides it). Pinning the repo's
+  # OpenAI-compatible /v1 URL here would speak the wrong protocol.
+
+agent:
+  # Under `focus` the coding posture collapses the toolset list to `coding`
+  # and demotes skills to names-only. `auto` is prompt-only, but this
+  # instance is never a code workspace — make that explicit.
+  coding_context: "off"
+  # The environment probe describes a Python toolchain this instance cannot
+  # execute (there is no terminal or code-execution toolset). A probe line
+  # the model cannot act on is noise, so it is off.
+  environment_probe: false
+
+platform_toolsets:
+  # Phase 0: web only — enough to prove the shell and the model path without
+  # pretending a data surface exists. The `market` toolset is added in the
+  # same commit as the plugin; `telegram` stays inert until the gateway is
+  # wired on purpose.
+  cli: [web]
+  telegram: [web]
+
+tool_output:
+  max_bytes: 50000
+  max_lines: 2000
+  max_line_length: 2000

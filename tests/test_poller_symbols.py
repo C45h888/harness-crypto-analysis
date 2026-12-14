@@ -1,22 +1,24 @@
 """Tests for the poller dynamic symbol selection control plane.
 
-Covers the Redis control-key surface (set/read/clear/status), the
-``resolve_active_symbols`` precedence logic, and the harness
-``--poller-symbols`` / ``--poller-symbols-reset`` / ``--poller-status``
-routes. No live Redis or Binance — all I/O is mocked.
+Covers the Redis control-key surface (set/read/clear/status) and the
+``resolve_active_symbols`` precedence logic, plus the control module the
+operator CLI mounts (``interaction_plane.control``). No live Redis or
+Binance — all I/O is mocked.
+
+The harness ``--poller-symbols`` flags were pruned with the shell-out
+adapter; the capability now lives on ``nooa market poller …``.
 """
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from market_service.commands.harness import _poller_control, build_parser
 from market_service.config import Settings
+from market_service.interaction_plane import control
 from market_service.poller import resolve_active_symbols
 from market_service.runtime.redis_store import RedisRuntimeStore
 
@@ -171,100 +173,35 @@ class PollerConfigEnvTests(unittest.TestCase):
         self.assertEqual(settings.symbols, ("BTCUSDT", "ETHUSDT", "SOLUSDT"))
 
 
-class HarnessPollerControlParserTests(unittest.TestCase):
-    """The parser accepts the new control-plane flags."""
-
-    def test_poller_symbols_flag(self):
-        p = build_parser()
-        args = p.parse_args(["--poller-symbols", "SOLUSDT"])
-        self.assertEqual(args.poller_symbols, "SOLUSDT")
-        self.assertFalse(args.poller_symbols_reset)
-        self.assertFalse(args.poller_status)
-
-    def test_poller_symbols_csv(self):
-        p = build_parser()
-        args = p.parse_args(["--poller-symbols", "SOLUSDT,BTCUSDT"])
-        self.assertEqual(args.poller_symbols, "SOLUSDT,BTCUSDT")
-
-    def test_poller_symbols_reset_flag(self):
-        p = build_parser()
-        args = p.parse_args(["--poller-symbols-reset"])
-        self.assertTrue(args.poller_symbols_reset)
-
-    def test_poller_status_flag(self):
-        p = build_parser()
-        args = p.parse_args(["--poller-status"])
-        self.assertTrue(args.poller_status)
-
-    def test_defaults_are_inert(self):
-        p = build_parser()
-        args = p.parse_args(["SOLUSDT"])
-        self.assertIsNone(args.poller_symbols)
-        self.assertFalse(args.poller_symbols_reset)
-        self.assertFalse(args.poller_status)
-
-
-class PollerControlHandlerTests(unittest.TestCase):
-    """_poller_control routes through the interaction-plane control module."""
+class PollerControlModuleTests(unittest.TestCase):
+    """The control module itself — the seam the operator CLI mounts."""
 
     def _run(self, coro):
         return asyncio.run(coro)
 
-    def _args(self, **overrides) -> argparse.Namespace:
-        base = dict(poller_symbols=None, poller_symbols_reset=False, poller_status=False)
-        base.update(overrides)
-        return argparse.Namespace(**base)
-
     def test_set_symbols(self):
         with patch("market_service.interaction_plane.control.poller_set",
-                      new_callable=AsyncMock) as m_set:
+                   new_callable=AsyncMock) as m_set:
             m_set.return_value = {"status": "ok", "action": "set",
                                   "active_symbols": ["SOLUSDT"]}
-            with patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379/0"}):
-                result = self._run(_poller_control(self._args(poller_symbols="solusdt")))
-        self.assertEqual(result["tool"], "poller.control")
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["data"]["action"], "set")
-        self.assertEqual(result["data"]["active_symbols"], ["SOLUSDT"])
+            result = self._run(control.poller_set(["solusdt"]))
+        self.assertEqual(result["action"], "set")
         m_set.assert_awaited_once_with(["solusdt"])
-
-    def test_set_symbols_rejects_empty_string(self):
-        with patch("market_service.interaction_plane.control.poller_set",
-                      new_callable=AsyncMock) as m_set:
-            m_set.return_value = {"status": "error",
-                                  "error": "no valid symbols provided"}
-            with patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379/0"}):
-                result = self._run(_poller_control(self._args(poller_symbols=" , ")))
-        self.assertEqual(result["status"], "error")
 
     def test_reset_clears_control_key(self):
         with patch("market_service.interaction_plane.control.poller_reset",
-                      new_callable=AsyncMock) as m_reset:
+                   new_callable=AsyncMock) as m_reset:
             m_reset.return_value = {"status": "ok", "action": "reset"}
-            with patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379/0"}):
-                result = self._run(_poller_control(self._args(poller_symbols_reset=True)))
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["data"]["action"], "reset")
+            result = self._run(control.poller_reset())
+        self.assertEqual(result["action"], "reset")
         m_reset.assert_awaited_once()
-
-    def test_status_returns_payload(self):
-        with patch("market_service.interaction_plane.control.poller_status",
-                      new_callable=AsyncMock) as m_status:
-            m_status.return_value = {"status": "ok", "action": "status",
-                                     "symbols": ["SOLUSDT"]}
-            with patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379/0"}):
-                result = self._run(_poller_control(self._args(poller_status=True)))
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["data"]["action"], "status")
-        self.assertEqual(result["data"]["symbols"], ["SOLUSDT"])
 
     def test_status_missing_reports_error(self):
         with patch("market_service.interaction_plane.control.poller_status",
-                      new_callable=AsyncMock) as m_status:
+                   new_callable=AsyncMock) as m_status:
             m_status.return_value = {"status": "error", "action": "status",
                                      "error": "no poller status found"}
-            with patch.dict(os.environ, {"REDIS_URL": "redis://localhost:6379/0"}):
-                result = self._run(_poller_control(self._args(poller_status=True)))
+            result = self._run(control.poller_status())
         self.assertEqual(result["status"], "error")
 
 

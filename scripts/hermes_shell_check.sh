@@ -1,0 +1,104 @@
+#!/bin/sh
+# Hermes runtime shell — phase 0 acceptance.
+#
+# Proves the base composition before any data surface is attached:
+#   1. the image builds from the pinned base
+#   2. the container boots through upstream's dispatcher
+#   3. the profile is rendered into HERMES_HOME
+#   4. the toolset selection is the one this repo chose
+#   5. the model path answers (skipped when no key is configured)
+#
+# No gateway, no Telegram, no Redis, no Postgres — those are later phases.
+#
+#   ./scripts/hermes_shell_check.sh            # full run
+#   ./scripts/hermes_shell_check.sh --no-model # skip step 5 (no key needed)
+set -u
+
+cd "$(dirname "$0")/.." || exit 1
+
+RUN_MODEL=1
+[ "${1:-}" = "--no-model" ] && RUN_MODEL=0
+
+FAILED=0
+ok()   { printf '  PASS  %s\n' "$1"; }
+bad()  { printf '  FAIL  %s\n' "$1"; FAILED=$((FAILED + 1)); }
+skip() { printf '  SKIP  %s\n' "$1"; }
+
+# `docker compose run` inherits stdin; a closed stdin makes the CLI think it
+# is non-interactive in ways that change the dispatcher path.
+run_hermes() { docker compose run --rm -T hermes "$@" 2>&1; }
+
+echo "== 1. base image =="
+BASE=$(docker compose config 2>/dev/null | awk '/HERMES_IMAGE/{print $2; exit}')
+echo "  base: ${BASE:-unknown}"
+if docker image inspect "${BASE%%@*}" >/dev/null 2>&1; then
+    DIGEST=$(docker image inspect --format '{{index .RepoDigests 0}}' "${BASE%%@*}" 2>/dev/null)
+    ok "base image present (${DIGEST:-no digest})"
+else
+    bad "base image missing — docker pull ${BASE}"
+fi
+
+echo "== 2. build =="
+if docker compose build hermes >/dev/null 2>&1; then
+    ok "hermes image builds"
+else
+    bad "hermes image build failed (run: docker compose build hermes)"
+    exit 1
+fi
+
+echo "== 3. boots through the dispatcher =="
+VER=$(run_hermes --version | grep -m1 '^Hermes Agent' )
+case "$VER" in
+    'Hermes Agent'*) ok "boots: $VER" ;;
+    *)              bad "hermes --version produced no version line" ;;
+esac
+
+echo "== 4. profile rendered =="
+CFG=$(run_hermes cat /opt/data/config.yaml)
+case "$CFG" in
+    *'provider: minimax'*) ok "config.yaml rendered with the minimax provider" ;;
+    *)                     bad "config.yaml missing or unrendered"; printf '%s\n' "$CFG" | head -20 ;;
+esac
+case "$CFG" in
+    *'coding_context: "off"'*|*"coding_context: 'off'"*|*'coding_context: off'*)
+        ok "coding_context is off" ;;
+    *) bad "coding_context is not off (focus would collapse the toolset list)" ;;
+esac
+case "$CFG" in
+    *'${'*) bad "an unresolved placeholder survived rendering" ;;
+    *)      ok "no unresolved placeholders" ;;
+esac
+
+SOUL=$(run_hermes cat /opt/data/SOUL.md)
+case "$SOUL" in
+    *'# Identity'*) ok "SOUL.md installed at the identity slot" ;;
+    *)              bad "SOUL.md not installed" ;;
+esac
+
+echo "== 5. toolset selection =="
+TOOLS=$(run_hermes -z "List the names of the tools you can call, one per line, and nothing else." || true)
+case "$TOOLS" in
+    *web_search*|*web*) ok "web toolset is reachable" ;;
+    *)                  bad "web toolset not visible (model path may be down)"; printf '%s\n' "$TOOLS" | head -10 ;;
+esac
+
+echo "== 6. model path =="
+if [ "$RUN_MODEL" -eq 0 ]; then
+    skip "model call (--no-model)"
+elif [ -z "$(grep -E '^NOOA_API_KEY=.+' .env 2>/dev/null)" ]; then
+    skip "model call (NOOA_API_KEY is not set in .env)"
+else
+    OUT=$(run_hermes -z "Reply with exactly: SHELL-OK")
+    case "$OUT" in
+        *SHELL-OK*) ok "model answered through the one-shot path" ;;
+        *)          bad "model call failed: $(printf '%s' "$OUT" | tail -5)" ;;
+    esac
+fi
+
+echo
+if [ "$FAILED" -eq 0 ]; then
+    echo "PHASE 0: PASS"
+    exit 0
+fi
+echo "PHASE 0: FAIL (${FAILED} check(s))"
+exit 1

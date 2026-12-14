@@ -12,10 +12,12 @@ One mount point covers every runtime surface:
 
     shell (VSCode):      ./nooa market envelope SOLUSDT --latest
     console script:      nooa-market market envelope SOLUSDT --latest
-    docker runtime:      docker compose --profile tools run --rm nooa \
+    docker runtime:      docker compose run --rm ooagent \
                              market envelope SOLUSDT --latest
-    through harness.py:  python -m market_service.commands.harness \
-                             --nooa market envelope SOLUSDT --latest
+
+The old ``python -m market_service.commands.harness …`` shell-out adapter
+was pruned; ``nooa market`` is the operator surface, and the agent surface
+is the runtime probe (``market_service.runtime.probe``).
 
 The ``market`` group reads/writes canonical state through the python objects
 in ``market_service/nooa_harness/`` (engine / runner / memory + the

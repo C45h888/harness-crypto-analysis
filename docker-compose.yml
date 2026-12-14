@@ -307,6 +307,52 @@ services:
 
     restart: ${RESTART_POLICY:-no}
 
+  # HERMES RUNTIME SHELL — the interpretation instance (phase 0).
+  #
+  # No gateway, no market tools yet: this service exists to prove the base
+  # composition — pinned image, rendered profile, working model path — before
+  # any data surface is attached. It joins ONLY `egress`; it cannot resolve
+  # redis, postgres, or any runtime control plane.
+  #
+  # Verify:
+  #   docker compose run --rm hermes --version
+  #   docker compose run --rm hermes tools
+  #   docker compose run --rm hermes -z "Reply with exactly: SHELL-OK"
+  #   docker compose run --rm hermes cat /opt/data/config.yaml
+  hermes:
+    build:
+      context: ./hermes
+      dockerfile: Dockerfile
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-nousresearch/hermes-agent:latest}
+    image: crypto-ai-anal-hermes:latest
+    cpus: ${HERMES_CPUS:-1.0}
+    mem_limit: ${HERMES_MEM_LIMIT:-1536m}
+    environment:
+      HERMES_UID: "10000"
+      HERMES_GID: "10000"
+      HERMES_MODEL: ${HERMES_MODEL:-MiniMax-M3.1-Flash}
+      HERMES_PROVIDER: ${HERMES_PROVIDER:-minimax}
+      # Same credential the runtime already uses — no new vendor.
+      MINIMAX_API_KEY: ${NOOA_API_KEY:-}
+    volumes:
+      - hermes_data:/opt/data
+    networks:
+      - egress
+    # Held open so the rendered profile can be inspected with `exec`;
+    # verification itself runs through `docker compose run`.
+    command: ["sleep", "infinity"]
+
+    # Auto-resurrect disabled — see the RESTART_POLICY note on `poller`.
+    restart: ${RESTART_POLICY:-no}
+
+networks:
+  # The only network this instance will ever use for egress. Kept separate
+  # from the default bridge so the shell shares no subnet with the data plane.
+  egress:
+    driver: bridge
+
 volumes:
   postgres_data:
   redis_data:
+  hermes_data:

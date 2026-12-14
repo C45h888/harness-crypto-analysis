@@ -216,6 +216,36 @@ def store_purge_legacy(yes: bool) -> None:
     _emit(asyncio.run(_op()))
 
 
+@command.group("poller", help="Poller control plane: active symbol set + live status.")
+def poller_group() -> None:
+    """Control-key reads/writes only — the poller picks them up on its next tick."""
+
+
+@poller_group.command("set")
+@click.argument("symbols")
+def poller_set_cmd(symbols: str) -> None:
+    """Set the active symbol list (comma-separated)."""
+    from market_service.interaction_plane import control as _control
+
+    _emit(asyncio.run(_control.poller_set(symbols.split(","))))
+
+
+@poller_group.command("reset")
+def poller_reset_cmd() -> None:
+    """Delete the control key; fall back to POLL_SYMBOLS / SYMBOLS env."""
+    from market_service.interaction_plane import control as _control
+
+    _emit(asyncio.run(_control.poller_reset()))
+
+
+@poller_group.command("status")
+def poller_status_cmd() -> None:
+    """Read the poller's live status projection from Redis."""
+    from market_service.interaction_plane import control as _control
+
+    _emit(asyncio.run(_control.poller_status()))
+
+
 @command.command("scope")
 def scope_cmd() -> None:
     """Show the identity this runtime will analyse (symbol + venue).
