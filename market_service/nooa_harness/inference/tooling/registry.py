@@ -79,10 +79,8 @@ TOOL_PHASE: dict[str, str] = {
 
 TOOL_HOME_DEFAULT: tuple[str, str] = ("evidence", "acquisition")
 
-# Every legal (loop, sub-loop) observation — the agent may use its own memory
-# anywhere it actually works. Declared as data (charter: the registry cannot
-# invent an authorization the FSM does not own; the home audit verifies each
-# of these resolves to a legal observation).
+# The agent's segmented notebook is available in flight. Output is not a
+# general dispatch surface: only the explicitly read-only composition window.
 _MEMORY_HOMES: tuple[tuple[str, str], ...] = (
     ("context", "intake"), ("context", "interpretation"),
     ("context", "framing"), ("context", "sourcing"),
@@ -90,9 +88,15 @@ _MEMORY_HOMES: tuple[tuple[str, str], ...] = (
     ("reasoning", "hypothesis"), ("reasoning", "analysis"),
     ("reasoning", "synthesis"),
     ("validation", "gate"), ("validation", "recovery"),
-    ("output", "composition"), ("output", "architecture"),
-    ("output", "placement"), ("output", "memory"),
 )
+
+# Plan acquisition is engine-owned FRAMING work, not a model tool turn.
+# In particular this does not give the model an early home for forecast proof.
+PLAN_TOOL_HOMES: dict[str, tuple[tuple[str, str], ...]] = {
+    "calc.forward.forecast": (("context", "framing"),),
+    "calc.forward.scenario": (("context", "framing"),),
+    "calc.scenario.evaluate": (("context", "framing"),),
+}
 
 
 TOOL_HOME_OVERRIDES: dict[str, tuple[str, str]] = {
@@ -105,15 +109,20 @@ TOOL_HOME_OVERRIDES: dict[str, tuple[str, str]] = {
 
 
 TOOL_HOME_OPTIONS_OVERRIDES: dict[str, tuple[tuple[str, str], ...]] = {
-    # memory.* is the AGENT's own memory: callable IN FLIGHT from any loop /
-    # sub-loop the agent actually works in. The FSM still adjudicates the
-    # live observation — this only declares that every one of these homes is
-    # a legal place to remember or recall.
-    **({
+    **{
         tool: _MEMORY_HOMES
-        for tool in ("memory.remember", "memory.recall",
-                     "memory.forget", "memory.stats")
-    }),
+        for tool in ("memory.remember", "memory.forget", "memory.stats")
+    },
+    "memory.recall": (*_MEMORY_HOMES, ("output", "composition")),
+    # Context gathers these reads; reasoning can re-pull correlated evidence
+    # and run task-specific event comparisons in analysis.
+    # Validation may recover a missing P3 correlation read after the hard
+    # track closed. The validation gate still refuses an incomplete track, so
+    # this home cannot reopen ANALYSIS or manufacture positioned proof.
+    "ns.read": (("evidence", "acquisition"), ("reasoning", "analysis"),
+                ("validation", "recovery")),
+    "calc.events.absorption": (("evidence", "acquisition"), ("reasoning", "analysis")),
+    "calc.events.walls": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.ofi.intervals": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.depth.average": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.observation.build": (("evidence", "acquisition"), ("reasoning", "analysis")),
@@ -121,9 +130,12 @@ TOOL_HOME_OPTIONS_OVERRIDES: dict[str, tuple[tuple[str, str], ...]] = {
     "calc.fit.depth_scaling": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.derived_diagnostic": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.price.delta": (("evidence", "acquisition"), ("reasoning", "analysis")),
-    "calc.scenario.evaluate": (("evidence", "acquisition"), ("reasoning", "analysis")),
+    # Bound scenario reads may resolve content/citation misses in recovery;
+    # this is not permission to reopen the positioned forward track.
+    "calc.scenario.evaluate": (("evidence", "acquisition"), ("validation", "recovery"),
+                               ("reasoning", "analysis")),
     "calc.feature.build": (("evidence", "acquisition"), ("reasoning", "analysis")),
-    "calc.forward.forecast": (("evidence", "acquisition"), ("reasoning", "analysis")),
+    "calc.forward.forecast": (("reasoning", "analysis"),),
     "calc.forward.join": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.forward.fit": (("evidence", "acquisition"), ("reasoning", "analysis")),
     "calc.forward.distribution": (("evidence", "acquisition"), ("reasoning", "analysis")),
@@ -145,16 +157,23 @@ TOOL_LOOP_OVERRIDES.update({
 })
 
 
-def tool_homes(tool: str) -> tuple[tuple[str, str], ...]:
-    """Return all FSM-authorized homes for a tool."""
+def tool_homes(tool: str, *, plan_bound: bool = False) -> tuple[tuple[str, str], ...]:
+    """Return declared homes for a known tool and one invocation authority."""
+    if tool not in TOOL_NAMES:
+        return ()
+    if plan_bound:
+        return PLAN_TOOL_HOMES.get(tool, ())
     return TOOL_HOME_OPTIONS_OVERRIDES.get(
         tool, (TOOL_HOME_OVERRIDES.get(tool, TOOL_HOME_DEFAULT),)
     )
 
 
 def tool_home(tool: str) -> tuple[str, str]:
-    """Return the preferred nested-loop/sub-loop home for a tool."""
-    return TOOL_HOME_OVERRIDES.get(tool, tool_homes(tool)[-1])
+    """Return the preferred dispatch home, raising for an unknown name."""
+    homes = tool_homes(tool)
+    if not homes:
+        raise KeyError(tool)
+    return TOOL_HOME_OVERRIDES.get(tool, homes[-1])
 
 
 def tool_loop(tool: str) -> str:

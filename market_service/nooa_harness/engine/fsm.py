@@ -772,7 +772,10 @@ def _registry_home_surface() -> dict[str, tuple[tuple[str, str], ...]]:
         TOOL_NAMES,
         tool_homes,
     )
-    return {tool: tool_homes(tool) for tool in TOOL_NAMES}
+    return {
+        tool: tuple(dict.fromkeys((*tool_homes(tool), *tool_homes(tool, plan_bound=True))))
+        for tool in TOOL_NAMES
+    }
 
 
 GOVERNANCE_MEMBRANE: AgenticLoopMembrane = AgenticLoopMembrane.canonical()

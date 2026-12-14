@@ -93,15 +93,19 @@ class OutputMemoryHandoffTests(unittest.IsolatedAsyncioTestCase):
         dispatch_turn = engine._dispatch_turn
 
         async def observe_dispatch(ctx, st):
-            calls = st.parsed_current.get("tool_calls") or []
             observation = st.controller.observation
-            for request in calls:
-                if request["name"].startswith("memory."):
-                    dispatch_calls.append((request["name"], request["args"].get("query"),
-                                           st.loop_tag, observation.nested_loop,
-                                           observation.sub_loop, st.controller is ctx.controller,
-                                           ctx.task_id))
+            controller = st.controller
+            batch = st.runtime.batch(
+                st.parsed_current, st.loop_tag, st.dispatch_origin, st.proposal_turn_id)
             await dispatch_turn(ctx, st)
+            for request, proposal in batch:
+                if (isinstance(request, dict)
+                        and str(request.get("name", "")).startswith("memory.")
+                        and proposal.status in {"pending", "dispatched"}):
+                    dispatch_calls.append((
+                        request["name"], request["args"].get("query"), st.loop_tag,
+                        observation.nested_loop, observation.sub_loop,
+                        controller is ctx.controller, ctx.task_id))
 
         engine._dispatch_turn = observe_dispatch
         artifact, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"},
@@ -148,9 +152,12 @@ class OutputMemoryHandoffTests(unittest.IsolatedAsyncioTestCase):
                         for entry in artifact.run_record["capability_log"]
                     ))
                 output_dispatches = [entry for entry in dispatches if entry[2] == LoopTag.OUTPUT]
+                expected_output = (
+                    [] if name == "denied falls back" else
+                    [requested[0]["args"]["query"]] if requested else
+                    [] if prior else [None])
                 self.assertEqual([entry[1] for entry in output_dispatches],
-                                 ([requested[0]["args"]["query"]] if requested else
-                                  [] if prior else [None]))
+                                 expected_output)
                 for entry in output_dispatches:
                     self.assertEqual(entry[3:6], (NestedLoop.OUTPUT, SubLoop.COMPOSITION, True))
                 self.assertEqual(memory.recall.await_args_list, [

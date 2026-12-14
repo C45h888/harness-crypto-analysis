@@ -406,13 +406,9 @@ LOOP_TAG_CROSSWALK: dict[str, tuple[NestedLoop, "SubLoop | None"]] = {
     # declarative home is FRAMING (the receipt close), never ACQUISITION.
     # Phase R7 removed the fetch tag with the fetch semantic.
     LoopTag.COMPREHENSION: (NestedLoop.CONTEXT, SubLoop.FRAMING),
-    # Live tags (assigned by reasoning.py / validation.py) — byte-identical to the previous
-    # driver map. VALIDATION tag homes to RECOVERY (the iterating core,
-    # matching PRIMARY_SUBLOOP + the CONTEXT→ACQUISITION / REASONING→ANALYSIS
-    # / OUTPUT→PLACEMENT pattern). GATE is first-opened but resolved via
-    # the dispatch registry homes — the tag names the core, not the first
-    # sub-loop. Repair dispatches authorize via this fallback; first-pass
-    # GATE authorizes via registry homes.
+    # These tags identify the stage and its representative sub-loop for
+    # observers and budgets. They never authorize tool work. The registry
+    # and live FSM observation decide that (e.g. GATE versus RECOVERY).
     LoopTag.EVIDENCE: (NestedLoop.CONTEXT, SubLoop.ACQUISITION),
     LoopTag.REASONING: (NestedLoop.REASONING, SubLoop.ANALYSIS),
     LoopTag.VALIDATION: (NestedLoop.VALIDATION, SubLoop.RECOVERY),

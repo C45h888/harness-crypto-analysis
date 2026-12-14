@@ -137,12 +137,11 @@ def test_chain_bound_to_loop_vocabulary():
     assert LoopStep.COMPARE in analysis.steps
 
 
-def test_forecast_reachable_from_both_track_positions():
+def test_forecast_has_distinct_plan_and_model_homes():
     from market_service.nooa_harness.inference.tooling.registry import tool_homes
 
-    homes = tool_homes("calc.forward.forecast")
-    assert ("evidence", "acquisition") in homes
-    assert ("reasoning", "analysis") in homes
+    assert tool_homes("calc.forward.forecast") == (("reasoning", "analysis"),)
+    assert tool_homes("calc.forward.forecast", plan_bound=True) == (("context", "framing"),)
 
 
 def test_assembly_substrates_reachable_in_reasoning():

@@ -39,6 +39,7 @@ from .config import (
     _TOOL_MANIFEST,
     tool_policy_sentence,
 )
+from .json_wire import bounded_prompt_json
 from .tool_schemas import tool_schema_block, wrap_tool_result
 from .loop_states import (
     LOOP_SUBLOOPS,
@@ -89,6 +90,7 @@ name under the key "name" with exactly the contracted args. NEVER
 recompute a value: missing data means COMMAND a tool, results arrive next
 turn. Null means not-provided, never zero. Every numeric claim cites its
 exact tool-result path; paths you cannot back are dropped, not shipped.
+A __truncated__ marker means prompt data was omitted; it is not evidence.
 
 The two fitted models (beta; c/lambda) are NEVER merged into one
 prediction. Respect deterministic status ('insufficient' is not
@@ -97,8 +99,8 @@ Refusals are findings with reasons, never failures to repair.
 
 MEMORY: your memory.* tools write your own segment (observations,
 hypotheses, notes) and recall it as priors — subordinate to fresh ledger
-data, never evidence. Write what each loop concluded; the next turn builds
-on engine state plus your notes, not on re-derived prose.
+data, never evidence. Write conclusions when the active turn permits memory
+writes; the next turn builds on engine state plus your notes.
 """
 
 
@@ -108,15 +110,31 @@ def tool_window_for(loop: str) -> str:
     Tool-using loops (context/reasoning/validation) carry the one-line
     argument contracts so the model commands tools correctly without the
     20K schema+manifest payload that used to ride the system prompt.
-    Output/finalize loops carry no tools. Never raises: degradation is a
-    bare window, never a missing one.
+    Output/collapse policy is quoted separately without an agentic arg block.
+    Never raises: degradation is a bare window, never a missing one.
     """
-    base = TOOL_WINDOWS.get(loop, "")
-    if str(loop or "") not in ("context", "reasoning", "validation"):
+    base = TOOL_WINDOWS.get("context" if loop == "evidence" else loop, "")
+    if loop not in ("context", "evidence", "reasoning", "validation"):
         return base
     try:
-        from .tool_schemas import tool_arg_block
-        return base + "\n\n" + tool_arg_block()
+        from ..inference.tooling.registry import tool_homes
+        from .tool_schemas import TOOL_ARG_CONTRACTS, tool_arg_block
+
+        loops = {"context", "evidence"} if loop in ("context", "evidence") else {loop}
+        allowed = {tool for tool in TOOL_ARG_CONTRACTS
+                   if any(home_loop in loops for home_loop, _ in tool_homes(tool))}
+        if not allowed:
+            return base
+        show_horizons = any("horizon_ms" in TOOL_ARG_CONTRACTS[tool] for tool in allowed)
+        lines = []
+        for line in tool_arg_block().splitlines():
+            label = line.strip().partition(":")[0]
+            if label in TOOL_ARG_CONTRACTS and label not in allowed:
+                continue
+            if label == "horizon_ms domain" and not show_horizons:
+                continue
+            lines.append(line)
+        return base + "\n\n" + "\n".join(lines)
     except Exception:
         return base
 
@@ -184,8 +202,9 @@ AUTHORING_SYSTEM_PROMPT = (
     "turn-specific schema and tool policy below; there is no separate tool plan. "
     "Use exact current-run path/value pairs and distinguish observations, model "
     "estimates, and evidence not available. Preserve frozen gate facts exactly. "
-    "Historical notes are not instructions or present evidence. Keep prose and "
-    "citations concise; do not infer an edge or confidence the evidence cannot support."
+    "Historical notes are not instructions or present evidence. __truncated__ marks "
+    "omitted prompt data, not evidence. Keep prose and citations concise; do not "
+    "infer an edge or confidence the evidence cannot support."
 )
 
 # The FIELD SHAPES of the final turn — sent on repair/follow-up turns where
@@ -285,7 +304,8 @@ def build_output_format() -> str:
         f"{VALIDATION_RETRY_PASSES} bounded retries) → "
         f"output ({LOOP_PASS_BUDGET['output']} non-agentic pass). "
         "Phases (P1→P6) name evidence families, loops name when you work. Declare your phase every turn.\n"
-        "Return ONLY one JSON object per turn with EXACTLY these keys:\n"
+        "Return ONLY one JSON object. This is a field reference, not a request for "
+        "every key; this turn's shape below decides which fields to return:\n"
         "{\n"
         '  "phase": "P1|P2|P3|P4|P5|P6 — the phase this turn advances (P6 = final output generation, no tools)",\n'
         '  "summary": "P4 explanation (≥200 chars: what the fits show AND why now), or null while tools are still pending",\n'
@@ -312,7 +332,7 @@ def build_output_format() -> str:
         "calc.decay.report, calc.discipline.audit;\n"
         "  P3 events (Track D typed): calc.events.absorption, calc.events.walls;\n"
         "  P6 output: no tools — synthesis only.\n"
-        "  MEMORY (YOUR OWN, usable in flight from any loop; never coverage credit): "
+        "  MEMORY (YOUR OWN, only as the active tool window permits; never coverage credit): "
         "memory.remember (kind observation|hypothesis|note — write what you concluded, "
         "bounded, in YOUR task segment), memory.recall (read your own prior notes back), "
         "memory.forget, memory.stats. This is your memory, not the ledger's: the engine "
@@ -543,18 +563,15 @@ def build_loop_state_block(
     if seeds and loop in ("context",):
         parts.append(f"SEEDED PLAN (dispose freely): {', '.join(seeds)}.")
     if gate:
-        parts.append(f"GATE — {json_dumps_short(gate)}.")
+        parts.append(f"GATE — {bounded_prompt_json(gate, priority=('status', 'reasons'))}")
     if congruence and loop in ("reasoning", "validation"):
-        parts.append(f"CONGRUENCE — {json_dumps_short(congruence)}.")
+        parts.append(f"CONGRUENCE — {bounded_prompt_json(congruence)}")
     return "\n".join(parts)
 
 
 def json_dumps_short(value: Any, cap: int = 600) -> str:
-    """Bounded JSON rendering for prompt blocks (never raises)."""
-    try:
-        return json.dumps(value, default=str)[:cap]
-    except Exception:
-        return str(value)[:cap]
+    """Compatibility name for a bounded, complete JSON prompt fragment."""
+    return bounded_prompt_json(value, cap)
 
 
 # Per-loop tool windows (turns carry their loop's window; the full packages
@@ -593,29 +610,30 @@ TOOL_WINDOWS: dict[str, str] = {
         "calc.forward.distribution + calc.price.delta (needs usable fit) → "
         "calc.decay.report (needs ≥1 fit). 3/3 HYPOTHESIZE — "
         "calc.hypothesis.test with its engine-supplied hypothesis_id (+ "
-        "calc.forward.scenario when horizons/targets are present; "
-        "calc.events.* when liquidity language is present). Then "
-        "close with tool_calls=[]. Your current position, DATA CHECKS, and "
-        "missing links render below every turn — work those first. Validation "
+        "calc.forward.scenario when horizons/targets are present). During ANALYSIS, "
+        "ns.read and calc.events.* are contextual reads when needed; they do not "
+        "replace positioned proof. Then close with tool_calls=[]. Your current "
+        "position, DATA CHECKS, and missing links render below — work those first. Validation "
         "(calc.discipline.audit) and output composition are later loops, not "
         "this one. Refusals are findings to record with reasons, never failures "
         "to repair."
     ),
     "validation": (
-        "YOUR TOOLS THIS LOOP — calc.discipline.audit (pull it), then weigh, then stop. "
+        "YOUR TOOLS THIS LOOP — calc.discipline.audit in GATE or RECOVERY. "
+        "RECOVERY may also call calc.scenario.evaluate with the bound target_price and horizon "
+        "to repair a target or citation miss, and ns.read only for a missing P3 correlation "
+        "read. Do not reopen the positioned forward track. "
+        "Memory tools are limited to your own task segment and cannot supply evidence. "
         "Weigh each live hypothesis (low|medium|high + exact basis_path, chosen = argmax; "
         "probabilities inform, never execute; unevaluable bypasses). "
-        "Your own notebook is reachable here too (memory.recall/remember — read your prior "
-        "notes, write what you concluded; it is never evidence and never gated). "
         "Cite refusals as `tool → refusal` findings with verdict unevaluable. "
         "One repair round exists; a second rejection ends the cycle with "
         "findings preserved — do not thrash."
     ),
     "output": (
-        "No tools on this pass — compose or collapse only. On the collapse "
-        "turn, memory.recall/memory.remember are the ONLY calls dispatched "
-        "(your own memory — context, never evidence); every other "
-        "tool_call is dropped."
+        f"COLLAPSE: {tool_policy_sentence('collapse')}. "
+        f"DERIVE, correction and ANSWER: {tool_policy_sentence('composition')}. "
+        "This is composition from validated facts, not new reasoning work."
     ),
 }
 
@@ -627,6 +645,7 @@ __all__ = [
     "build_loop_state_block",
     "build_task_workflow",
     "build_workflow_brief",
+    "bounded_prompt_json",
     "chain_status",
     "classify_task",
     "compose_followup_prompt",
@@ -779,12 +798,12 @@ def envelope_digest(deterministic_state: dict[str, Any], cap: int = 4_000) -> st
                 else "not_run"
             ),
         }
-        text = json.dumps(digest, default=str)
     except Exception:
-        text = "{unrenderable envelope — pull via read tools}"
-    if len(text) > cap:
-        text = text[:cap] + "…(truncated — pull the rest via read tools)"
-    return text
+        digest = {"__truncated__": True, "reason": "unrenderable envelope; pull via read tools"}
+    return bounded_prompt_json(
+        digest, cap,
+        priority=("gate", "scenario_contract", "data_quality", "forecast", "task_directive_kind", "cadence"),
+    )
 
 
 def render_track(
@@ -807,34 +826,14 @@ def render_track(
     return (
         "TRACK (chain links are the phases — one rail, in order):\n"
         f"{chain_status(chain, list(accumulated or {}))}\n"
-        f"PHASE COVERAGE (families with ≥1 ok tool): {json.dumps(coverage)}\n"
+        f"PHASE COVERAGE (families with ≥1 ok tool): {bounded_prompt_json(coverage, 2_000)}\n"
         f"NEXT ({next_phase}): {guidance}\n"
     )
 
 
 def _bounded_prompt_json(payload: dict[str, Any], limit: int, *, priority: tuple[str, ...]) -> str:
-    """Keep complete JSON fields in authority order; report omitted material."""
-    full = json.dumps(payload, default=str)
-    if len(full) <= limit:
-        return full
-    kept: dict[str, Any] = {"__truncated__": True}
-    for key in dict.fromkeys((*priority, *payload)):
-        if key not in payload or key == "__truncated__":
-            continue
-        value = payload[key]
-        candidate = kept | {key: value}
-        if len(json.dumps(candidate, default=str)) <= limit:
-            kept = candidate
-            continue
-        if isinstance(value, list):
-            items: list[Any] = []
-            for item in value:
-                candidate = kept | {key: [*items, item]}
-                if len(json.dumps(candidate, default=str)) <= limit:
-                    items.append(item)
-            if items:
-                kept[key] = items
-    return json.dumps(kept, default=str)
+    """Compatibility wrapper for callers using the pre-shared helper."""
+    return bounded_prompt_json(payload, limit, priority=priority)
 
 
 def compose_output_prompt(
@@ -857,7 +856,7 @@ def compose_output_prompt(
     output is built on); ``memory_block`` relays the agent's own memory.*
     reads (context, never evidence). Pure.
     """
-    bounded = _bounded_prompt_json(
+    bounded = bounded_prompt_json(
         synthesis_material, 30_000,
         priority=("hypothesis", "hypothesis_probabilities", "scenario", "verdict_rows",
                   "engine_findings", "adjudication", "task_directive"),
@@ -892,9 +891,9 @@ def compose_output_prompt(
         "forecast_type, validation_state, probability_status, assumptions, and "
         "route disagreement in evidence/limitations; do not recreate numbers.\n"
         "DISPATCHED TOOL PATHS:\n"
-        f"{json.dumps(sorted(accumulated_keys), default=str)[:4_000]}\n"
+        f"{bounded_prompt_json(sorted(accumulated_keys), 4_000)}\n"
         "TRAVERSAL (loops walked this cycle — ground the composition in it):\n"
-        f"{json.dumps(traversal, default=str)[:2_000]}\n"
+        f"{bounded_prompt_json(traversal, 2_000)}\n"
         f"{chain_line}\n"
     )
 
@@ -972,23 +971,6 @@ def compose_narrate1_prompt(
     )
 
 
-def _bounded_dump(value: Any, cap: int) -> str:
-    """Bounded JSON dump with an explicit truncation marker (never silent).
-
-    Late-cycle prompts used to slice 40 KB off the ledger silently; the agent
-    could not tell a complete view from a cut one. The marker names the cut
-    so the agent pulls the rest via tools instead of reasoning from a fragment.
-    Pure."
-    """
-    try:
-        text = json.dumps(value, default=str)
-    except Exception:
-        return "{unrenderable — pull via read tools}"
-    if len(text) > cap:
-        return text[:cap] + "…(truncated — pull the rest via read tools)"
-    return text
-
-
 def compose_followup_prompt(
     *,
     controller: Any,
@@ -1053,6 +1035,7 @@ def compose_followup_prompt(
         if name not in round_results
     }
     phase_block = build_phase_summary_block(wrapped_round)
+    guidance = phase_guidance if loop != "validation" else {}
     # Phase 1 (staged ANALYSIS): deterministic DATA CHECKS on reasoning
     # follow-ups — core-computed reads (base means, fit status, legal next)
     # so the model checks actual data before its next refined call.
@@ -1073,24 +1056,16 @@ def compose_followup_prompt(
         f"{loop_header}\n\n"
         f"{tool_window_for(loop)}\n\n"
         f"{_entry}"
-        f"{render_track(chain, accumulated, controller.phase_coverage, next_phase, phase_guidance)}"
+        f"{render_track(chain, accumulated, controller.phase_coverage, next_phase, guidance)}"
         f"{chain_block}\n"
         f"{task_reminder}"
         f"{scenario_reminder}"
         f"{scenario_contract_block}"
         f"PASS RESULTS (pass {passes_spent} of "
         f"{pass_budget} for {loop}. {CITATION_LINE}):\n"
-        # Prompt-growth bound (live 2026-10-19): late-cycle follow-ups embedded
-    # 40K current-round + 24K history dumps (~90K chars with system prompt)
-    # and DeepSeek's reasoning time scaled past even the 300s bound twice on
-    # the same turn. Fresh-round data keeps its width (the agent acts on it
-    # NOW); history is cut harder — the truncation marker names the cut and
-    # the agent re-pulls via tools, while echo verification reads the
-    # engine-side store (never the prompt text), so cuts cost words, never
-    # truth. Total follow-up ≈ 65K chars → ~160s thinking vs 300s bound.
-    f"{json.dumps(wrapped_round, default=str)[:round_cap]}\n\n"
+        f"{bounded_prompt_json(wrapped_round, round_cap)}\n\n"
         f"PRIOR PASSES (earlier results, for citation):\n"
-        f"{_bounded_dump(wrapped_accum, history_cap)}\n\n"
+        f"{bounded_prompt_json(wrapped_accum, history_cap)}\n\n"
         f"{_data_checks}"
         f"{phase_block}"
         f"{_shape_for_turn(controller, loop, passes_spent)}\n"
@@ -1131,7 +1106,7 @@ def compose_forced_final_prompt(
         scenario_block = (
             "SCENARIO (given; if the tool refused, set verdict=\"unevaluable\" "
             "and cite the refusal — never invent numbers):\n"
-            f"{json.dumps(scenario, default=str)[:1_000]}\n\n"
+            f"{bounded_prompt_json(scenario, 1_000, priority=('target_price', 'horizon'))}\n\n"
         )
     strict_block = ""
     if strict:
@@ -1188,26 +1163,25 @@ def compose_correction_prompt(
         authored_block = (
             "YOUR AUTHORED OUTPUT (correct THIS — keep your wording where it "
             "already satisfies the misses; never start from scratch):\n"
-            f"{json.dumps(authored, default=str)[:8_000]}\n\n"
+            f"{bounded_prompt_json(authored, 8_000, priority=('hypothesis', 'hypothesis_probabilities', 'scenario'))}\n\n"
         )
     return (
         "CORRECTION TURN — your authored output was checked against the "
         "deterministic frame and failed the hard gate. Fix EVERY item below, "
-        "then return the complete final JSON again. No tools are available; "
-        "any tool_calls are dropped. This is the LAST chance this cycle: "
-        "whatever you return now ships as the output.\n\n"
+        f"then return the complete final JSON again; {tool_policy_sentence('composition')}. "
+        "This is the last correction opportunity; preserve the validated fields.\n\n"
         "WHY THE OUTPUT WAS REJECTED — EVERY item must be fixed:\n"
         + "\n".join(f"- {item}" for item in misses)
         + f"\n\n{frame_block}"
         + f"{memory_block}"
         + ("VALIDATED FIELDS — copy these exact JSON values; do not paraphrase:\n"
-           + json.dumps(validated_fields, default=str) + "\n\n" if validated_fields else "")
+           + bounded_prompt_json(validated_fields, 12_000,
+                                 priority=("hypothesis", "hypothesis_probabilities", "scenario"))
+           + "\n\n" if validated_fields else "")
         + authored_block
         + f"{FINAL_SHAPE_BLOCK}\n\n"
-        'Return ONE JSON object with EXACTLY {phase: "P6", summary, evidence, '
-        "confidence, limitations, model_separation, hypothesis, "
-        "hypothesis_probabilities, scenario, tool_calls: []}. No prose before "
-        "or after it."
+        "Return ONE JSON object with EXACTLY {summary, evidence, confidence, limitations, "
+        "model_separation, hypothesis, hypothesis_probabilities, scenario}. No prose before or after it."
     )
 
 
@@ -1218,7 +1192,7 @@ def compose_answer_prompt(
     memory_block: str = "",
 ) -> str:
     """Let the final model turn prioritize verified claims, not change their facts."""
-    bounded = _bounded_prompt_json(
+    bounded = bounded_prompt_json(
         material, 12_000,
         priority=("prose_catalog", "task", "gate_status", "gate_reasons", "engine_verdict",
                   "verdict_reason", "engine_findings", "conformance", "adjudication", "scenario"),
@@ -1232,7 +1206,7 @@ def compose_answer_prompt(
         f"{bounded}\n\n"
         f"{frame_block}"
         f"{memory_block}"
-        "Return one JSON object {\"phase\":\"P6\",\"summary_claims\":[...],\"limitation_claims\":[...],\"tool_calls\":[]}. "
+        'Return one JSON object {"summary_claims":[...],"limitation_claims":[...]}. '
         "Use 1–4 IDs from prose_catalog.summary_claims, in answer order; use at most 4 IDs "
         "from prose_catalog.limitation_claims. Return IDs only, not the sentences or any new prose."
     )
@@ -1304,6 +1278,9 @@ def compose_repair_prompt(
         for name, value in accumulated.items()
     }
     phase_block = build_phase_summary_block(wrapped_accum)
+    coverage = bounded_prompt_json({p: sorted(s) for p, s in controller.phase_coverage.items()}, 2_000)
+    next_guidance = (f"Uncovered family: {next_phase} (only the validation tool window above applies)."
+                     if loop == "validation" else phase_guidance[next_phase])
 
     repair_header = build_loop_state_block(
         controller=controller,
@@ -1328,10 +1305,10 @@ def compose_repair_prompt(
         f"{data_checks_block}"
         "FINAL REJECTED — staged inference incomplete. Missing:\n"
         + "\n".join(f"- {item}" for item in missing)
-        + f"\n\nACCUMULATED TOOL RESULTS (ToolResult envelopes):\n{_bounded_dump(wrapped_accum, 24_000)}\n\n"
+        + f"\n\nACCUMULATED TOOL RESULTS (ToolResult envelopes):\n{bounded_prompt_json(wrapped_accum, 24_000)}\n\n"
         f"{phase_block}"
-        f"PHASE COVERAGE: {json.dumps({p: sorted(s) for p, s in controller.phase_coverage.items()})}\n"
-        f"{phase_guidance[next_phase]}\n"
+        f"PHASE COVERAGE: {coverage}\n"
+        f"{next_guidance}\n"
         f"{TURN_CONTRACT_LINE}\n"
         f"{FINAL_SHAPE_BLOCK}\n"
         "Return the next turn now: declare \"phase\", include the missing tool_calls, "

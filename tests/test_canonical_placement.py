@@ -1,25 +1,14 @@
-"""Canonical-output PLACEMENT — deliver + confirm, settle on delivery (C2).
-
-Pins the canonical-path semantics of ``docs/CLI_ANSWER_SURFACE_PLAN.md`` §3
-as implemented:
-
-  - PLACEMENT = deliver the answer to its sink + place the canonical row;
-    the frozen ``answer_text`` is the answer OF RECORD;
-  - a canonical-write failure is RECORDED as ``run_record_errors`` and the
-    cycle SETTLES (the run record is bookkeeping);
-  - a delivery failure (composer render or sink) is terminal and honest:
-    ``delivery_failed``, truthful ``final_validation``, the row still lands
-    best-effort;
-  - store-less deployments settle with the answer on the surface;
-  - the engine's own readers (prior ledger recall, wake high-water) read the
-    canonical rows.
-"""
+"""Canonical publication: frozen host handoff, sink ack, and independent writes."""
 
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+from market_service.nooa_harness.engine.core import context
 from market_service.nooa_harness.engine.core.answer import answer_from_record
+from market_service.nooa_harness.engine.fsm import GovernanceEventKind
 from market_service.nooa_harness.engine.failure_fsm import FAILURE_FSM, FailureKind
 from market_service.nooa_harness.engine.loop_states import LoopTerminal
 from tests.test_engine import _engine, _wake
@@ -52,12 +41,18 @@ class PlacementSemanticsTests(unittest.IsolatedAsyncioTestCase):
         ]
         return _engine(llm_responses=turns)
 
-    async def test_delivery_places_the_canonical_row(self):
+    async def test_host_handoff_places_the_canonical_row_without_a_sink_ack(self):
         engine, _store, postgres, _m = self._authored_engine()
+        engine._deliver_answer = AsyncMock()
         output, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="canonical placement walk")
         self.assertEqual(meta["terminal"], "settled")
-        self.assertEqual(meta["delivery"], {"delivered": True, "error": None})
+        self.assertEqual(meta["delivery"], {
+            "status": "host_handoff", "available": True, "host_handoff": True,
+            "sink_acknowledged": False, "delivered": False, "error": None,
+        })
+        self.assertFalse(meta["final_validation"]["delivered"])
+        engine._deliver_answer.assert_not_awaited()
         self.assertEqual(meta["run_record_errors"], [])
         # ONE canonical row: the frozen answer of record + the run record
         self.assertEqual(len(postgres.inserted), 1)
@@ -70,21 +65,44 @@ class PlacementSemanticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.terminal, "pending_settlement")
         self.assertEqual(postgres.updated[-1].terminal, "settled")
         self.assertIn("ledger", row.run_record["deterministic_state"])
+        receipt = output.run_record["deterministic_state"]["loop_receipts"][-1]
+        self.assertNotIn("confirm", receipt["steps"])
 
-    async def test_write_failure_settles_with_run_record_errors(self):
+    async def test_injected_async_sink_acknowledges_exact_frozen_text(self):
+        engine, store, postgres, _m = self._authored_engine()
+        engine.answer_sink = AsyncMock(return_value=None)
+        output, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"})
+        self.assertEqual(meta["terminal"], "settled")
+        self.assertEqual(meta["delivery"], {
+            "status": "sink_acknowledged", "available": True, "host_handoff": True,
+            "sink_acknowledged": True, "delivered": True, "error": None,
+        })
+        engine.answer_sink.assert_awaited_once_with(output.answer_text)
+        self.assertEqual(output.answer_text, meta["answer"])
+        self.assertEqual(output.answer_text, postgres.updated[-1].answer_text)
+        self.assertEqual(output.answer_text, store.published[-1].answer_text)
+        receipt = output.run_record["deterministic_state"]["loop_receipts"][-1]
+        self.assertIn("confirm", receipt["steps"])
+
+    async def test_write_failure_does_not_veto_sink_ack(self):
         engine, _store, postgres, _m = self._authored_engine()
 
         async def _boom(output):
             raise RuntimeError("durable ledger down")
 
+        sink = []
+        engine.answer_sink = sink.append
         postgres.insert_canonical_output = _boom
+        postgres.update_canonical_output = AsyncMock(return_value=False)
         output, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="write-failure walk")
-        # the run record is bookkeeping: failure is RECORDED, never blocking
         self.assertEqual(meta["terminal"], "settled")
-        self.assertTrue(meta["delivery"]["delivered"])
+        self.assertEqual(meta["delivery"]["status"], "sink_acknowledged")
+        self.assertEqual(meta["persistence"]["postgres_status"], "failed")
+        self.assertEqual(meta["persistence"]["redis_status"], "skipped")
         self.assertTrue(any("durable ledger down" in e["error"]
                             for e in meta["run_record_errors"]))
+        self.assertEqual(sink, [meta["answer"]])
         self.assertEqual(meta["answer"], output.answer_text)
 
     async def test_delivery_failure_is_honest_and_terminal(self):
@@ -97,37 +115,107 @@ class PlacementSemanticsTests(unittest.IsolatedAsyncioTestCase):
         output, meta = await engine.narrate_cycle(
             _wake(), {"decision": "fire"}, task="delivery-failure walk")
         self.assertEqual(meta["terminal"], "delivery_failed")
-        self.assertFalse(meta["delivery"]["delivered"])
-        self.assertIn("surface unreachable", meta["delivery"]["error"])
-        # honest final_validation: the verdict reports the failed delivery
+        self.assertEqual(meta["delivery"], {
+            "status": "sink_failed", "available": True, "host_handoff": True,
+            "sink_acknowledged": False, "delivered": False,
+            "error": "RuntimeError: surface unreachable",
+        })
         self.assertFalse(meta["final_validation"]["delivered"])
-        self.assertIn("delivery_error", meta["final_validation"])
-        # the answer OF RECORD still lands (best-effort) for the audit
+        self.assertEqual(meta["final_validation"]["delivery_error"], meta["delivery"]["error"])
+        # The sink error does not remove the host's frozen answer or block the write.
+        self.assertEqual(meta["run_record_errors"], [])
         self.assertEqual(len(postgres.inserted), 1)
-        self.assertIsNotNone(postgres.inserted[0].answer_text)
+        self.assertTrue(output.answer_text)
+        self.assertEqual(postgres.inserted[0].answer_text, output.answer_text)
+        self.assertEqual(meta["answer"], output.answer_text)
 
-    async def test_store_less_deployment_settles(self):
+    async def test_render_failures_never_offer_text_to_a_sink(self):
+        for failure in (RuntimeError("broken renderer"), None):
+            with self.subTest(failure=failure):
+                engine, store, postgres, _m = self._authored_engine()
+                engine.answer_sink = AsyncMock()
+                with patch("market_service.nooa_harness.engine.core.answer.render_answer",
+                           side_effect=failure, return_value=" \n"):
+                    output, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"})
+                self.assertEqual(output.terminal, "delivery_failed")
+                self.assertEqual(meta["delivery"]["status"], "render_failed")
+                self.assertTrue(meta["delivery"]["error"])
+                self.assertFalse(meta["delivery"]["available"])
+                self.assertFalse(meta["delivery"]["host_handoff"])
+                self.assertFalse(meta["delivery"]["sink_acknowledged"])
+                engine.answer_sink.assert_not_awaited()
+                self.assertIsNone(meta["answer"])
+                self.assertIsNone(output.answer_text)
+                self.assertIsNotNone(output.answer["conformance"])
+                self.assertEqual(output.to_dict(), postgres.updated[-1].to_dict())
+                self.assertEqual(output.to_dict(), store.published[-1].to_dict())
+
+    async def test_redis_only_deployment_projects_without_claiming_durable_write(self):
         engine, store, _postgres, _m = self._authored_engine()
         engine.postgres = None
-
-        async def _boom(output):
-            raise RuntimeError("no redis")
-
-        store.publish_canonical_output = _boom
-        _output, meta = await engine.narrate_cycle(
-            _wake(), {"decision": "fire"}, task="store-less walk")
-        self.assertEqual(meta["terminal"], "settled")
-        self.assertTrue(meta["delivery"]["delivered"])
-        self.assertTrue(meta["run_record_errors"])
-        self.assertIsNotNone(meta["answer"])
-
-    async def test_frozen_text_is_the_answer_of_record(self):
-        engine, store, postgres, _m = self._authored_engine()
         output, meta = await engine.narrate_cycle(
-            _wake(), {"decision": "fire"}, task="frozen parity walk")
-        self.assertEqual(output.answer_text, meta["answer"])
-        # the projection carries the same bytes the CLI surface returns
-        self.assertEqual(store.published[-1].answer_text, meta["answer"])
+            _wake(), {"decision": "fire"}, task="redis-only walk")
+        self.assertEqual(meta["terminal"], "settled")
+        self.assertEqual(meta["delivery"]["status"], "host_handoff")
+        for receipt in (meta["persistence"], meta["persistence"]["final_trace"]):
+            self.assertFalse(receipt["postgres"])
+            self.assertEqual(receipt["postgres_status"], "not_configured")
+            self.assertTrue(receipt["redis"])
+        self.assertTrue(meta["run_record_errors"])
+        self.assertEqual(store.published[-1].answer_text, output.answer_text)
+
+    async def test_initial_and_final_projection_failures_are_both_reported(self):
+        engine, store, postgres, _m = self._authored_engine()
+        store.publish_canonical_output = AsyncMock(side_effect=[
+            RuntimeError("initial projection down"), RuntimeError("final projection down"),
+        ])
+        output, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"})
+        self.assertEqual(meta["terminal"], "settled")
+        self.assertEqual(meta["delivery"]["status"], "host_handoff")
+        self.assertEqual(meta["run_record_errors"], [
+            {"source": "run_record", "error": "RuntimeError: initial projection down"},
+            {"source": "run_record", "error": "RuntimeError: final projection down"},
+        ])
+        self.assertEqual(meta["persistence"]["final_trace"]["redis_status"], "failed")
+        self.assertEqual(postgres.updated[-1].answer_text, output.answer_text)
+        self.assertNotIn("final_trace", output.run_record["deterministic_state"]["persistence"])
+
+    async def test_wake_denial_without_context_returns_diagnostics_without_a_write(self):
+        engine, store, postgres, _m = self._authored_engine()
+        engine.settings = SimpleNamespace(symbols=("SOLUSDT",))
+        engine.answer_sink = AsyncMock()
+        output, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"})
+        self.assertEqual(meta["terminal"], "infra_failed")
+        self.assertEqual(output.terminal, meta["terminal"])
+        self.assertIn("symbol_not_captured", meta["governance_denial"])
+        self.assertEqual(meta["delivery"], {
+            "status": "no_answer", "available": False, "host_handoff": False,
+            "sink_acknowledged": False, "delivered": False, "error": None,
+        })
+        self.assertIsNone(meta["answer"])
+        self.assertIsNone(output.answer_text)
+        engine.answer_sink.assert_not_awaited()
+        self.assertEqual(postgres.inserted, [])
+        self.assertEqual(store.published, [])
+
+    async def test_late_governance_denial_preserves_actual_sink_ack(self):
+        engine, _store, postgres, _m = self._authored_engine()
+        engine.answer_sink = AsyncMock()
+        must_govern = context._must_govern
+
+        def deny_settle(controller, kind, *args, **kwargs):
+            if kind is GovernanceEventKind.SETTLE:
+                raise context.GovernanceDenied("settle denied", controller)
+            return must_govern(controller, kind, *args, **kwargs)
+
+        with patch.object(context, "_must_govern", side_effect=deny_settle):
+            output, meta = await engine.narrate_cycle(_wake(), {"decision": "fire"})
+        self.assertEqual(meta["terminal"], "infra_failed")
+        self.assertEqual(meta["governance_denial"], "settle denied")
+        self.assertEqual(meta["delivery"]["status"], "sink_acknowledged")
+        engine.answer_sink.assert_awaited_once_with(output.answer_text)
+        self.assertEqual(len(postgres.inserted), 1)
+        self.assertEqual(postgres.updated[0].run_id, output.run_id)
 
 
 class FailureVocabularyTests(unittest.TestCase):

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
@@ -152,16 +153,93 @@ def _persistence_state(cycle_meta: dict[str, Any]) -> dict[str, Any]:
     """Bounded durability receipt — outcomes and error KINDS, not error text."""
     raw = cycle_meta.get("persistence")
     raw = raw if isinstance(raw, dict) else {}
-    final = raw.get("final")
+    # OUTPUT writes the post-settlement refresh as ``final_trace``.  Keep the
+    # older ``final`` spelling readable for direct callers, but never let a
+    # synthetic shape hide the production receipt.
+    final = raw.get("final_trace")
+    if not isinstance(final, dict):
+        final = raw.get("final")
     final = final if isinstance(final, dict) else {}
+    error_kinds = {
+        str(key) for key in raw if str(key).endswith("_error")
+    } | {
+        f"final_{key}" for key in final if str(key).endswith("_error")
+    }
     return {
         "postgres": bool(raw.get("postgres")),
         "redis": bool(raw.get("redis")),
         "redis_skipped": bool(raw.get("redis_skipped")),
+        "postgres_status": _bounded(raw.get("postgres_status"), 64),
+        "redis_status": _bounded(raw.get("redis_status"), 64),
         "final_postgres": bool(final.get("postgres")),
-        "error_kinds": sorted(
-            key for key in raw if str(key).endswith("_error")
-        )[:_MAX_REASONS],
+        "final_redis": bool(final.get("redis")),
+        "final_postgres_status": _bounded(final.get("postgres_status"), 64),
+        "final_redis_status": _bounded(final.get("redis_status"), 64),
+        "error_kinds": sorted(error_kinds)[:_MAX_REASONS],
+    }
+
+
+def _count(value: Any) -> int:
+    """Counts are non-negative integers; malformed telemetry is zero."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _bounded_counts(value: Any) -> dict[str, int]:
+    """Keep a small, stable set of named counters."""
+    raw = value if isinstance(value, dict) else {}
+    bounded: dict[str, int] = {}
+    for key in sorted(raw, key=str)[:_MAX_REASONS]:
+        label = _bounded(key, 64)
+        if label is not None:
+            bounded[label] = _count(raw.get(key))
+    return bounded
+
+
+def _status_counts(rows: Any, field: str) -> dict[str, int]:
+    """Count a bounded set of receipt statuses without exposing row content."""
+    counts: Counter[str] = Counter()
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        status = _bounded(row.get(field), 64)
+        if status is not None:
+            counts[status] += 1
+    return dict(sorted(counts.items())[:_MAX_REASONS])
+
+
+def _runtime_state(cycle_meta: dict[str, Any]) -> dict[str, Any]:
+    """Bounded operator receipt for turns, attempts, proposals and tools."""
+    raw = cycle_meta.get("runtime")
+    raw = raw if isinstance(raw, dict) else {}
+    counts = raw.get("counts")
+    counts = counts if isinstance(counts, dict) else {}
+    return {
+        "logical_turns": _bounded_counts(counts.get("logical_turns")),
+        "accepted_turns": _bounded_counts(counts.get("accepted_turns")),
+        "provider_attempts": _bounded_counts(counts.get("provider_attempts")),
+        "tool_invocations": _bounded_counts(counts.get("tool_invocations")),
+        "tool_proposals": _count(counts.get("tool_proposals")),
+        "blocked": _bounded_counts(counts.get("blocked")),
+        "turn_statuses": _status_counts(raw.get("turns"), "status"),
+        "provider_attempt_outcomes": _status_counts(
+            raw.get("provider_attempts"), "outcome"),
+        "tool_proposal_statuses": _status_counts(
+            raw.get("tool_proposals"), "status"),
+    }
+
+
+def _delivery_state(cycle_meta: dict[str, Any]) -> dict[str, Any]:
+    """Host handoff and sink acknowledgment remain distinct observations."""
+    raw = cycle_meta.get("delivery")
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "status": _bounded(raw.get("status"), 64),
+        "available": bool(raw.get("available")),
+        "host_handoff": bool(raw.get("host_handoff")),
+        "sink_acknowledged": bool(raw.get("sink_acknowledged")),
+        "delivered": bool(raw.get("delivered")),
     }
 
 
@@ -233,6 +311,8 @@ async def emit_cycle_telemetry(
                 "gate": _bounded(meta.get("gate"), 64),
                 "status": _bounded(getattr(artifact, "status", None), 64),
                 "durable": _persistence_state(meta),
+                "runtime": _runtime_state(meta),
+                "delivery": _delivery_state(meta),
                 "wake_id": wake_id,
                 "session_id": session_id,
                 "llm_calls": meta.get("llm_calls"),

@@ -7,6 +7,8 @@ close); citation enforcement lives in the validator parse gates instead.
 These tests pin that contract from both sides.
 """
 
+import json
+
 
 class _StubController:
     observation = None
@@ -55,7 +57,11 @@ def test_full_dump_preserved():
         task_reminder="", scenario_reminder="", scenario_steer="",
         phase_guidance={"output": "do output"}, next_phase="output")
     dump = prompt.split("ACCUMULATED TOOL RESULTS")[1].split("PHASE COVERAGE")[0]
-    assert len(dump) > 24_000, len(dump)
+    payload_text = dump.split(":\n", 1)[1].strip()
+    assert len(payload_text) <= 24_000, len(payload_text)
+    payload = json.loads(payload_text)
+    assert payload["__truncated__"] is True
+    assert payload["tool0"]["data"]["x"] == "y" * 2000
 
 
 def test_generic_close_intact():

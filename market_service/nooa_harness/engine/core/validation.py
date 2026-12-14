@@ -23,9 +23,11 @@ from typing import Any, Mapping
 
 from . import context
 from ..llm import narration_failure_kind
-from ..schemas import coerce_turn, extract_narration_turn
+from ..accounting import RuntimeBudgetExceeded
+from ..schemas import TurnKind
 from ..controller import next_uncovered_phase
 from ..config import (
+    FORCED_FINAL_TURN_LIMIT,
     SUMMARY_MIN_CHARS,
     LOOP_PASS_BUDGET,
     MAX_DISPATCHES_PER_PASS,
@@ -34,7 +36,6 @@ from ..config import (
 )
 from .context import (
     CycleRuntimeState,
-    _mark_declared,
     freeze_chain,
     run_runtime_failure,
     run_validation_terminal,
@@ -280,8 +281,6 @@ async def run_validation(
         # The completed track needs this read, not another prose request. The
         # audit owns its no-go/unknown-cost assessment; never supply model costs.
         st._audit_recovery_sent = True
-        previous = st.parsed_current
-        st.parsed_current = {"tool_calls": [{"name": DISCIPLINE_TOOL, "args": {}}]}
         st.dispatched_in_pass = 0
         st.capability_log.append({
             "capability": "engine.track.required_dispatch", "result": "ok",
@@ -289,10 +288,9 @@ async def run_validation(
             "detail": {"origin": "engine_recovery", "position": "validation/recovery",
                        "tool": DISCIPLINE_TOOL, "args": {}},
         })
-        try:
+        with context.temporary_tools(st, [{"name": DISCIPLINE_TOOL, "args": {}}],
+                                     origin="engine_recovery"):
             await engine._dispatch_turn(ctx, st)
-        finally:
-            st.parsed_current = previous
         return await run_validation(engine, ctx, st)
     # FORCED FINAL — the missing link (config budget comment promised
     # "narrate#1 + tool follow-ups + repairs + forced-final" but no such turn
@@ -442,9 +440,19 @@ async def run_validation(
             evidence_digest=final_evidence_digest(st), adjudication_block=_adj_block,
             scenario_contract_block=render_status_block(st.scenario_contract, st.controller),
         )
+    kind = TurnKind.AUTHORING if authoring else TurnKind.REPAIR
     try:
-        raw_repair = await engine._call_llm(repair_prompt, authoring=authoring)
+        turn = st.runtime.start_turn("validation", kind.value)
+    except RuntimeBudgetExceeded:
+        # Reserved finalization still has a chance; it cannot reopen analysis.
+        st.validation_retries_used = VALIDATION_RETRY_PASSES
+        return await run_validation(engine, ctx, st)
+    try:
+        raw_repair = await context.call_model_turn(engine, st, turn, repair_prompt, authoring=authoring)
         context.record_tier(st)
+    except RuntimeBudgetExceeded:
+        st.validation_retries_used = VALIDATION_RETRY_PASSES
+        return await run_validation(engine, ctx, st)
     except Exception as exc:
         log.exception("repair turn failed; dispatching to the failure node")
         # Cause-carrying kinds: Signal B stall verdicts route as their
@@ -455,24 +463,22 @@ async def run_validation(
         # Bounded RETRY: substrate dispatches the narration worker, which
         # re-attempts the repair call (worker owns the transport).
         raw_repair = await context.recover_narration_call(
-            engine, ctx, st, repair_prompt, authoring=authoring,
+            engine, ctx, st, repair_prompt, authoring=authoring, turn=turn,
         )
         if raw_repair is None:
+            if st.failure_kind == "budget_exhausted":
+                st.failure_kind = st.failure_detail = None
+                st.validation_retries_used = VALIDATION_RETRY_PASSES
+                return await run_validation(engine, ctx, st)
             return await run_runtime_failure(engine, ctx, st)
         context.record_tier(st)
     st.llm_calls += 1
     st.passes_per_loop["validation"] = st.passes_per_loop.get("validation", 0) + 1
-    candidate, extraction = extract_narration_turn(raw_repair)
-    parsed_repair = coerce_turn(candidate)
+    parsed_repair, extraction, _ = context.parse_model_turn(st, turn, raw_repair, kind)
     if parsed_repair is None:
         log.warning("repair produced no unambiguous narration turn (%s)", extraction)
         return await run_validation(engine, ctx, st)
-    if authoring:
-        # No additional tools on a turn repairing only the interpretation.
-        parsed_repair["tool_calls"] = []
-    st.parsed_current = parsed_repair
-    st.turn_log.append(parsed_repair)
-    st.controller = _mark_declared(st.controller, parsed_repair)
+    context.adopt_turn(st, parsed_repair, turn)
     st.dispatched_in_pass = 0
     await engine._dispatch_turn(ctx, st)
     # A repair that only repeats a deterministically refused/suppressed tool
@@ -536,7 +542,7 @@ async def _forced_final_turn(
         _ff_dc = _dc_ff(st.accumulated_tool_results) or ""
     except Exception:
         log.exception("forced-final adjudication build failed; finalizing without it")
-    for attempt in (1, 2):
+    for attempt in range(1, FORCED_FINAL_TURN_LIMIT + 1):
         prompt = kb.compose_forced_final_prompt(
             task=ctx.task, missing=missing, evidence_digest=digest,
             scenario=ctx.scenario, strict=(attempt > 1),
@@ -545,23 +551,21 @@ async def _forced_final_turn(
                 getattr(ctx, "scenario_contract", None), st.controller),
         )
         try:
-            raw_final = await engine._call_llm(prompt, authoring=True)
+            turn = st.runtime.start_turn("validation", TurnKind.FORCED_FINAL.value, finalization=True)
+            raw_final = await context.call_model_turn(engine, st, turn, prompt, authoring=True)
             context.record_tier(st)
         except Exception as exc:
             log.warning("forced final turn (attempt %d) failed: %s", attempt, exc)
             return None
         st.llm_calls += 1
-        candidate, extraction = extract_narration_turn(raw_final)
-        parsed_final = coerce_turn(candidate)
+        parsed_final, extraction, _ = context.parse_model_turn(st, turn, raw_final, TurnKind.FORCED_FINAL)
         if parsed_final is None:
             log.warning("forced final turn (attempt %d) unparseable (%s)", attempt, extraction)
             continue
         if _has_interpretation(parsed_final):
-            parsed_final["tool_calls"] = []  # tool-free finalization; never dispatch
-            st.parsed_current = parsed_final
-            st.turn_log.append(parsed_final)
-            st.controller = _mark_declared(st.controller, parsed_final)
+            context.adopt_turn(st, parsed_final, turn)
             return parsed_final
+        turn.finish(False, "empty_interpretation")
         log.warning(
             "forced final turn (attempt %d) returned an empty interpretation; "
             "%s", attempt, "retrying strictly" if attempt == 1 else "judging")

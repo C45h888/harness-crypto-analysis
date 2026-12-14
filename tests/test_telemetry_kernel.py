@@ -669,8 +669,42 @@ class AgenticTelemetryTests(unittest.TestCase):
         self._emit(engine, ctx, self._artifact(), {
             "terminal": "settled", "gate": "green", "llm_calls": 4,
             "tool_rounds": 2, "repairs": 0,
+            "runtime": {
+                "counts": {
+                    "logical_turns": {"work": 3, "finalization": 1},
+                    "accepted_turns": {"work": 2, "finalization": 1},
+                    "provider_attempts": {"work": 4, "finalization": 1},
+                    "tool_invocations": {"dispatch": 2, "plan": 1},
+                    "tool_proposals": 4,
+                    "blocked": {"dispatch_tool_invocation": 1},
+                },
+                "turns": [
+                    {"status": "accepted"}, {"status": "rejected"},
+                    {"status": "accepted"}, {"status": "accepted"},
+                ],
+                "provider_attempts": [
+                    {"outcome": "returned"}, {"outcome": "failed"},
+                    {"outcome": "returned"},
+                ],
+                "tool_proposals": [
+                    {"status": "dispatched"}, {"status": "denied"},
+                    {"status": "skipped"}, {"status": "dispatched"},
+                ],
+            },
+            "delivery": {
+                "status": "sink_acknowledged", "available": True,
+                "host_handoff": True, "sink_acknowledged": True,
+                "delivered": True, "error": "must not enter telemetry",
+            },
             "persistence": {
-                "postgres": True, "redis": True, "final": {"postgres": True},
+                "postgres": True, "redis": True,
+                "postgres_status": "written", "redis_status": "written",
+                # This is the shape emitted by OUTPUT after settlement.
+                "final_trace": {
+                    "postgres": True, "redis": True,
+                    "postgres_status": "written", "redis_status": "written",
+                    "redis_error": "x" * 5000,
+                },
                 "postgres_error": "x" * 5000,
             },
         })
@@ -701,9 +735,29 @@ class AgenticTelemetryTests(unittest.TestCase):
         self.assertEqual(cycle["transitions"], 2)
         self.assertEqual(cycle["denials"], 1)
         self.assertTrue(cycle["durable"]["postgres"])
+        self.assertEqual(cycle["durable"]["postgres_status"], "written")
+        self.assertEqual(cycle["durable"]["final_redis_status"], "written")
         # Error TEXT never enters telemetry — only bounded error KINDS.
-        self.assertEqual(cycle["durable"]["error_kinds"], ["postgres_error"])
+        self.assertEqual(cycle["durable"]["error_kinds"],
+                         ["final_redis_error", "postgres_error"])
         self.assertNotIn("postgres_error", cycle["durable"])
+        self.assertEqual(cycle["runtime"], {
+            "logical_turns": {"finalization": 1, "work": 3},
+            "accepted_turns": {"finalization": 1, "work": 2},
+            "provider_attempts": {"finalization": 1, "work": 4},
+            "tool_invocations": {"dispatch": 2, "plan": 1},
+            "tool_proposals": 4,
+            "blocked": {"dispatch_tool_invocation": 1},
+            "turn_statuses": {"accepted": 3, "rejected": 1},
+            "provider_attempt_outcomes": {"failed": 1, "returned": 2},
+            "tool_proposal_statuses": {
+                "denied": 1, "dispatched": 2, "skipped": 1,
+            },
+        })
+        self.assertEqual(cycle["delivery"], {
+            "status": "sink_acknowledged", "available": True,
+            "host_handoff": True, "sink_acknowledged": True, "delivered": True,
+        })
 
     def test_reemitting_a_cycle_collapses_on_identity(self):
         sink = _Store()

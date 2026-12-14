@@ -39,6 +39,8 @@ import time
 import uuid
 from typing import Any
 
+from .accounting import RuntimeBudgetExceeded, StreamingUnavailable, provider_attempt
+from .json_wire import MAX_TURN_RESPONSE_CHARS
 from .config import (
     AGENTIC_MAX_TOOL_ROUNDS,
     _STRUCTURED_OK,
@@ -163,31 +165,26 @@ async def call_narration_llm(
     if (allow_structured and not authoring and NarrationTurn is not None
             and _STRUCTURED_OK is not False and structured_output_enabled()):
         try:
-            response = await asyncio.wait_for(
-                llm.acall(
-                    messages=messages,
-                    output_model=NarrationTurn,
-                    max_tokens=narration_max_tokens(),
-                    **_timeout_kw,
-                ),
-                timeout=timeout_s,
-            )
+            with provider_attempt("structured"):
+                response = await asyncio.wait_for(
+                    llm.acall(
+                        messages=messages, output_model=NarrationTurn,
+                        max_tokens=narration_max_tokens(), **_timeout_kw,
+                    ), timeout=timeout_s,
+                )
             _STRUCTURED_OK = True
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, RuntimeBudgetExceeded):
             raise
         except Exception:
             log.warning("structured narration call refused; falling back to raw JSON")
             _STRUCTURED_OK = False
             response = None
     if response is None:
-        response = await asyncio.wait_for(
-            llm.acall(
-                messages=messages,
-                max_tokens=narration_max_tokens(),
-                **_timeout_kw,
-            ),
-            timeout=timeout_s,
-        )
+        with provider_attempt("buffered"):
+            response = await asyncio.wait_for(
+                llm.acall(messages=messages, max_tokens=narration_max_tokens(), **_timeout_kw),
+                timeout=timeout_s,
+            )
     # 0) Structured-model surface: already validated, serialize to JSON.
     content = getattr(response, "content", None)
     if BaseModel is not None and isinstance(content, BaseModel):
@@ -354,8 +351,9 @@ async def call_narration_llm_streaming(
     streaming is unavailable (caller falls back to buffered ``acall``) and
     ``NarrationStalledError`` with cadence evidence on stall/timeout.
     """
-    from .narration_stream import stream_deltas
-    from .schemas import extract_json_object
+    from contextlib import aclosing
+    from .narration_stream import litellm, stream_deltas
+    from .schemas import extract_json_candidate
     from .telemetry import emit_narration_heartbeat
 
     # Capability detection (never assume): SSE needs the real NOOA client
@@ -365,9 +363,8 @@ async def call_narration_llm_streaming(
     # reported as a NarrationStalledError (0 bytes) instead of falling back.
     # RuntimeError is the documented "streaming unavailable" signal and the
     # driver's caller falls back to buffered narration.
-    if not getattr(llm, "model", None):
-        raise RuntimeError(
-            "streaming unavailable: client exposes no routing model")
+    if litellm is None or not getattr(llm, "model", None):
+        raise StreamingUnavailable("streaming unavailable: no adapter or routing model")
 
     if system_prompt is None:
         from .kb import build_system_prompt
@@ -416,52 +413,57 @@ async def call_narration_llm_streaming(
     text_parts: list[str] = []
     finish_reason = None
     bytes_in = 0
+    visible_chars = 0
     shape_formed = False
     last_beat_at = time.monotonic()
     last_beat_bytes = 0
     try:
-        stream = stream_deltas(
-            llm, messages=messages,
-            max_tokens=narration_max_tokens(), timeout=absolute_cap,
-            authoring=authoring,
-        )
-        while True:
-            try:
-                delta = await asyncio.wait_for(
-                    stream.__anext__(), timeout=_CADENCE_BYTE_GAP_S,
-                )
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError:
-                await _beat("stalled_no_bytes", bytes_in,
-                            cause=f"no chunk for {_CADENCE_BYTE_GAP_S:.0f}s")
-                raise _stalled("stalled_no_bytes", bytes_in) from None
-            text_parts.append(delta.text or "")
-            if delta.finish_reason in {"stop", "length", "tool_calls", "content_filter"}:
-                finish_reason = delta.finish_reason
-            bytes_in += len(delta.text or "") + len(delta.thinking or "")
-            now = time.monotonic()
-            if (bytes_in - last_beat_bytes >= _HEARTBEAT_BYTES
-                    or now - last_beat_at >= _HEARTBEAT_S):
-                if not shape_formed:
+        with provider_attempt("stream"):
+            stream = stream_deltas(
+                llm, messages=messages,
+                max_tokens=narration_max_tokens(), timeout=absolute_cap,
+                authoring=authoring,
+            )
+            async with aclosing(stream):
+                while True:
                     try:
-                        shape_formed = extract_json_object("".join(text_parts)) is not None
-                    except Exception:
-                        shape_formed = False
-                await _beat("chunk", bytes_in)
-                last_beat_at, last_beat_bytes = now, bytes_in
-            elapsed = now - t0
-            if elapsed >= deadline and not shape_formed:
-                await _beat("stalled_thinking", bytes_in,
-                            cause=f"{bytes_in} bytes, no JSON shape in {elapsed:.0f}s")
-                raise _stalled("stalled_thinking", bytes_in)
-            if elapsed >= absolute_cap:
-                await _beat("timeout", bytes_in,
-                            cause=f"absolute cap {absolute_cap:.0f}s")
-                raise _stalled("timeout", bytes_in)
-    except NarrationStalledError:
-        raise
-    except RuntimeError:
+                        delta = await asyncio.wait_for(
+                            stream.__anext__(), timeout=_CADENCE_BYTE_GAP_S,
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        await _beat("stalled_no_bytes", bytes_in,
+                                    cause=f"no chunk for {_CADENCE_BYTE_GAP_S:.0f}s")
+                        raise _stalled("stalled_no_bytes", bytes_in) from None
+                    visible_chars += len(delta.text or "")
+                    if visible_chars > MAX_TURN_RESPONSE_CHARS:
+                        await _beat("complete", bytes_in, cause="response_size_limit")
+                        return _note_tier("streamed_oversized", "")
+                    text_parts.append(delta.text or "")
+                    if delta.finish_reason in {"stop", "length", "tool_calls", "content_filter"}:
+                        finish_reason = delta.finish_reason
+                    bytes_in += len(delta.text or "") + len(delta.thinking or "")
+                    now = time.monotonic()
+                    if (bytes_in - last_beat_bytes >= _HEARTBEAT_BYTES
+                            or now - last_beat_at >= _HEARTBEAT_S):
+                        if not shape_formed:
+                            try:
+                                shape_formed = extract_json_candidate("".join(text_parts))[0] is not None
+                            except Exception:
+                                shape_formed = False
+                        await _beat("chunk", bytes_in)
+                        last_beat_at, last_beat_bytes = now, bytes_in
+                    elapsed = now - t0
+                    if elapsed >= deadline and not shape_formed:
+                        await _beat("stalled_thinking", bytes_in,
+                                    cause=f"{bytes_in} bytes, no JSON shape in {elapsed:.0f}s")
+                        raise _stalled("stalled_thinking", bytes_in)
+                    if elapsed >= absolute_cap:
+                        await _beat("timeout", bytes_in,
+                                    cause=f"absolute cap {absolute_cap:.0f}s")
+                        raise _stalled("timeout", bytes_in)
+    except (RuntimeBudgetExceeded, StreamingUnavailable, NarrationStalledError):
         raise
     except Exception as exc:
         # Transport error mid-stream: the heartbeat stream ends without a

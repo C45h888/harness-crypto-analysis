@@ -117,8 +117,15 @@ class ModelBackendConfig:
         litellm import cost.
         """
         from nooa.unifiedllm.registry import get_llm_client
+        from nooa.unifiedllm.retry_config import RetryConfig
 
-        options: dict[str, Any] = {"temperature": self.temperature}
+        # The runtime counts attempts and owns retries; do not layer hidden
+        # client retries under a single billed logical turn.
+        options: dict[str, Any] = {
+            "temperature": self.temperature,
+            "retry_config": RetryConfig(max_retries=0, rate_limit_extra_retries=0),
+            "num_retries": 0,
+        }
         if self.api_key:
             options["api_key"] = self.api_key
         if self.base_url:

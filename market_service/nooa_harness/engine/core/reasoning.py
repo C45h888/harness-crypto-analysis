@@ -27,16 +27,15 @@ import logging
 from typing import Any
 
 from . import context
-from ..schemas import coerce_turn, extract_json_object
+from ..accounting import RuntimeBudgetExceeded
+from ..schemas import TurnKind
 from ..config import (
-    AGENTIC_MAX_LLM_TURNS,
     LOOP_PASS_BUDGET,
     MAX_DISPATCHES_PER_PASS,
 )
 from .context import (
     CycleRuntimeState,
     _open_once,
-    _mark_declared,
     freeze_chain,
     run_runtime_failure,
 )
@@ -154,8 +153,12 @@ async def run_evidence(
     first_error = ""
     terminal_kind = "narration_failed"
     try:
-        raw_1 = await engine._call_llm(user_prompt_1)
+        turn = st.runtime.start_turn("evidence", TurnKind.EVIDENCE.value)
+        raw_1 = await context.call_model_turn(engine, st, turn, user_prompt_1)
         context.record_tier(st)
+    except RuntimeBudgetExceeded as exc:
+        st.failure_kind, st.failure_detail = "budget_exhausted", str(exc)
+        return await run_runtime_failure(engine, ctx, st)
     except Exception as exc:
         log.exception("narration#1 failed")
         first_error = f"{type(exc).__name__}: {exc}"
@@ -178,7 +181,7 @@ async def run_evidence(
             st.failure_kind = terminal_kind
             st.failure_detail = first_error
             raw_1 = await context.recover_narration_call(
-                engine, ctx, st, user_prompt_1,
+                engine, ctx, st, user_prompt_1, turn=turn,
             )
             if raw_1 is not None:
                 context.record_tier(st)
@@ -203,7 +206,7 @@ async def run_evidence(
     st.llm_calls += 1
     st.passes_per_loop["evidence"] += 1
     st.dispatched_in_pass = 0
-    parsed_1 = coerce_turn(extract_json_object(raw_1))
+    parsed_1, extraction, _ = context.parse_model_turn(st, turn, raw_1, TurnKind.EVIDENCE)
     if parsed_1 is None:
         st.controller = st.controller.advance(
             context.failure_event("parse_failed")
@@ -216,16 +219,14 @@ async def run_evidence(
         context.set_terminal(st.deterministic_state, terminal)
         return await engine._degraded_artifact(
             st.deterministic_state, st.capability_log,
-            "narration_parse_failed: no JSON object in output",
+            f"narration_parse_failed: {extraction}",
         ), {"task": (ctx.task or "")[:200] or None,
             "scenario": ctx.scenario,
             "llm_calls": st.llm_calls, "terminal": terminal}
     st.parsed_1 = parsed_1
-    st.parsed_current = parsed_1
-    st.turn_log.append(parsed_1)
-    st.controller = _mark_declared(st.controller, parsed_1)
+    context.adopt_turn(st, parsed_1, turn)
     while (st.passes_per_loop["evidence"] < LOOP_PASS_BUDGET["evidence"]
-           and st.llm_calls < AGENTIC_MAX_LLM_TURNS):
+           and st.runtime.can_start()):
         if not (isinstance(st.parsed_current.get("tool_calls"), list)
                 and st.parsed_current.get("tool_calls")):
             break  # candidate stands; reasoning may still pull
@@ -235,7 +236,8 @@ async def run_evidence(
             if st.failure_kind:
                 return await run_runtime_failure(engine, ctx, st)
             break
-    engine._name_pending(st)
+    forwarded = st.runtime.handoff(st.parsed_current, "evidence", "reasoning", st.proposal_turn_id)
+    st.pending_handoff = st.parsed_current if forwarded else None
     # A generic P3 read is not evidence of the quote-response comparison.
     # Attempt the registered probe once through ordinary dispatch/governance
     # when the model didn't call it. Exhausted budget still means not_tested.
@@ -244,18 +246,15 @@ async def run_evidence(
         horizon = comparison_horizon(st.task_plan)
         if horizon and not any(outcome.canonical == ABSORPTION_TOOL and outcome.result == "ok"
                                for outcome in st.controller.outcomes):
-            prior_turn = st.parsed_current
             st.dispatched_in_pass = 0
-            st.parsed_current = {"tool_calls": [{"name": ABSORPTION_TOOL, "args": {}}]}
             st.capability_log.append({
                 "capability": "engine.comparison.probe", "result": "requested",
                 "scope": {"symbol": engine.symbol, "venue": engine.venue},
                 "detail": {"tool": ABSORPTION_TOOL, "horizon_ms": horizon},
             })
-            try:
+            with context.temporary_tools(st, [{"name": ABSORPTION_TOOL, "args": {}}],
+                                         origin="engine_comparison"):
                 await engine._dispatch_turn(ctx, st)
-            finally:
-                st.parsed_current = prior_turn
         comparison = comparison_status(
             ctx.task, st.accumulated_tool_results, horizon_ms=horizon,
             refusals=st.controller.recorded_tool_refusals(),
@@ -291,6 +290,8 @@ async def run_evidence(
                if not _coverage.get(p)]
         ),
     }
+    if forwarded:
+        _handoff["forwarded_tool_proposals"] = forwarded
     if comparison:
         _handoff["quote_response_comparison"] = comparison
     record_entry(
@@ -338,6 +339,11 @@ async def run_reasoning(
     the FSM retry decision (no synthesis, visit marked incomplete).
     """
     st.loop_tag = "reasoning"
+    if st.pending_handoff is not None:
+        st.parsed_current, st.pending_handoff = st.pending_handoff, None
+    else:
+        # Do not replay an evidence batch that was already disposed.
+        st.parsed_current = {}
     # FIRST SEMANTIC (reasoning entry): read the CENTRAL LEDGER for this task
     # segment — understanding + plan (comprehension close) + handoff (evidence
     # close). Deterministic: by kind and append order, never by similarity or
@@ -391,7 +397,7 @@ async def run_reasoning(
     )
     def has_turn_budget() -> bool:
         return (st.passes_per_loop["reasoning"] < LOOP_PASS_BUDGET["reasoning"]
-                and st.llm_calls < AGENTIC_MAX_LLM_TURNS)
+                and st.runtime.can_start())
 
     last_dispatched = None
     recovered_join = False
@@ -399,15 +405,12 @@ async def run_reasoning(
         # The ceiling bounds new LLM turns, not the tool batch already
         # returned by the last allowed turn. Dispatch has its own ceiling.
         calls = st.parsed_current.get("tool_calls")
-        turn_before = st.parsed_current
         recover = (not calls and not recovered_join and st.chain_halt is None
                    and st.reason_position == 0 and st.position_hits.get("assemble", 0) > 0
                    and position_status(st.controller.outcomes, "assemble")["missing"] == [JOIN_TOOL]
                    and has_turn_budget())
         if not calls and not recover:
             if st.reason_position >= len(POSITION_ORDER) or not has_turn_budget():
-                break
-            if st.llm_calls >= AGENTIC_MAX_LLM_TURNS - 4:
                 break
             st.dispatched_in_pass = 0
             if await engine._followup_turn(ctx, st) is None:
@@ -427,12 +430,10 @@ async def run_reasoning(
                 "detail": {"origin": "engine_recovery", "position": "assemble",
                            "tool": JOIN_TOOL, "args": call["args"]},
             })
-            st.parsed_current = {"tool_calls": [call]}
-        try:
+            with context.temporary_tools(st, [call], origin="engine_recovery"):
+                await engine._dispatch_turn(ctx, st)
+        else:
             await engine._dispatch_turn(ctx, st)
-        finally:
-            if recover:
-                st.parsed_current = turn_before
         last_dispatched = st.parsed_current
         if st.reason_position < len(POSITION_ORDER):
             active_position = POSITION_ORDER[st.reason_position]

@@ -40,7 +40,7 @@ from market_service.runtime.scope import (
 
 from . import context
 from .context import CycleRuntimeState, _CycleContext
-from ..schemas import coerce_turn, extract_json_object
+from ..schemas import TurnKind
 from ..kb import PHASE_GUIDANCE as _PHASE_GUIDANCE
 from ..controller import CycleController
 from ..fsm import GOVERNANCE_MEMBRANE, GovernanceEvent, GovernanceEventKind
@@ -448,17 +448,6 @@ async def run_comprehension(
             "The final scenario block must echo fit_status + n_windows_usable + r2 "
             "and its rationale (≥80 chars) must name them beside the verdict."
         )
-    user_prompt_1 = (
-        f"{task_block}"
-        f"{scenario_block}"
-        f"WAKE: {wake_block}\n\n"
-        "ENVELOPE STATE (gate reads + wake identity — READ-PLANE; pull "
-        "everything else yourself via tools; never recompute values, "
-        "COMMAND the read tools and cite their paths):\n"
-        f"{json.dumps(st.deterministic_state, default=str)[:60_000]}\n\n"
-    )
-    # user_prompt_1 is a local compose (not a carrier field) — kept local.
-
     # --- COMPREHENSION PASS (1 LLM call, no tools) ---
     # --- TASK DIRECTIVE (Phase A reparse + Phase B assessment) ---
     # UNDERSTANDING (sole author): single entry over the canonical prompt
@@ -477,12 +466,13 @@ async def run_comprehension(
     raw_proposal: dict[str, Any] | None = None
     if _assessment_due:
         try:
-            raw_assessment = await engine._call_llm(
-                assessment_prompt(task, directive), allow_structured=False)
+            turn = st.runtime.start_turn("comprehension", TurnKind.ASSESSMENT.value)
+            raw_assessment = await context.call_model_turn(
+                engine, st, turn, assessment_prompt(task, directive), allow_structured=False,
+            )
             st.llm_calls += 1
             context.record_tier(st)
-            parsed_assessment = coerce_turn(
-                extract_json_object(raw_assessment))
+            parsed_assessment, _, _ = context.parse_model_turn(st, turn, raw_assessment, TurnKind.ASSESSMENT)
             if parsed_assessment is None:
                 assessment_note = "assessment_unparseable; deterministic parse stands"
             else:

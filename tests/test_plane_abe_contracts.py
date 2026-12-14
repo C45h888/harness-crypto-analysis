@@ -378,7 +378,7 @@ class OutputLoopWindowTests(unittest.TestCase):
 
         window = TOOL_WINDOWS["output"]
         self.assertIn("memory.recall", window)
-        self.assertIn("memory.remember", window)
+        self.assertNotIn("memory.remember", window)
         self.assertIn("dropped", window)
         self.assertNotIn("No tools this pass", window)
 

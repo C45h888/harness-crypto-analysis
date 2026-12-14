@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from contextlib import nullcontext, redirect_stdout
 from typing import Any
 from uuid import UUID
 
@@ -124,15 +126,13 @@ async def _load_run_record(
     settings = _settings()
     source = None
     record: dict[str, Any] | None = None
-    if not redis_only:
+    if not redis_only and settings.database_url:
         postgres = PostgresRuntimeStore(settings.database_url)
         try:
             await postgres.connect()
-            record = await postgres.read_canonical_output(
-                symbol, run_id=run_id, venue=venue,
-            )
-            if record is not None:
-                source = "postgres"
+            row = await postgres.read_canonical_output(symbol, run_id=run_id, venue=venue)
+            if isinstance(row, dict) and (run_id is None or str(row.get("run_id")) == run_id):
+                source, record = "postgres", row
         finally:
             await postgres.close()
     if record is None:
@@ -877,7 +877,7 @@ def inference_group() -> None:
 @click.option("--force", is_flag=True, expose_value=False,
               help="legacy alias; run already requests a manual wake")
 @click.option("--json", "json_only", is_flag=True,
-              help="emit one JSON result on stdout, without a separate prose preamble")
+              help="emit one JSON result on stdout; send incidental diagnostics to stderr")
 @click.option("--task", default=None,
               help="interactive-plane directive: free-text trade hypothesis / "
                    "question the cycle must answer (frames H0/H1, persists on "
@@ -890,8 +890,6 @@ def inference_group() -> None:
 def inference_run(symbol: str, venue: str, task: str | None,
                   target: str | None, horizon: str, json_only: bool) -> None:
     """Request one task-directed inference cycle now; no --force needed."""
-    from market_service.nooa_harness.inference_runner import run_inference_once
-
     scenario = None
     if target is not None:
         try:
@@ -904,11 +902,16 @@ def inference_run(symbol: str, venue: str, task: str | None,
         scenario = {"target_price": str(target_dec), "horizon": horizon}
 
     async def _run() -> dict[str, Any]:
+        from market_service.nooa_harness.inference_runner import run_inference_once
+
         # The explicit command is the manual wake request, not a gate override.
         return await run_inference_once(symbol, venue=venue, force=True,
                                         task=task, scenario=scenario)
 
-    result = asyncio.run(_run())
+    # The one-shot command owns stdout. Keep Python/provider diagnostics
+    # outside the JSON document, including during lazy import and shutdown.
+    with redirect_stdout(sys.stderr) if json_only else nullcontext():
+        result = asyncio.run(_run())
     if result.get("status") == "refused":
         # Identity refusal (0 LLM calls): report and exit non-zero so a
         # scripted caller cannot mistake a no-op for a cycle.
@@ -916,10 +919,9 @@ def inference_run(symbol: str, venue: str, task: str | None,
         raise click.exceptions.Exit(2)
     answer = result.get("answer")
     if answer and not json_only:
-        # C2 (plan §4.1): the cycle-close stdout surface IS the answer —
-        # the operator sees it the moment the run settles. The machine
-        # metadata stays beside it as the run-record read-out.
-        click_echo(answer)
+        # Display the host's frozen handoff. Writing stdout here does not
+        # imply downstream acknowledgment; metadata retains that distinction.
+        click_echo(answer, color=True)
         click_echo("")
     _emit(result)
 
@@ -928,32 +930,36 @@ def inference_run(symbol: str, venue: str, task: str | None,
 @click.argument("symbol", default=_default_symbol)
 @click.option("--venue", default=_default_venue)
 @click.option("--run-id", "run_id", default=None,
-              help="render the answer of one exact run record")
+              help="read the frozen answer of one exact run record")
 def inference_answer(symbol: str, venue: str, run_id: str | None) -> None:
     """Return THE answer of a past cycle — the authoritative deliverable.
 
-    The frozen ``answer_text`` exactly as delivered at cycle close (parity
-    by identity). For the diagnostic record behind it (raw run JSON),
-    use ``inference read``.
+    Print the frozen ``answer_text`` without invoking the model or rendering
+    it again. For the diagnostic run record use ``inference read``.
     """
-    from market_service.nooa_harness.engine.core.answer import answer_from_record
+    async def _run() -> str:
+        _, record = await _load_run_record(symbol, venue, run_id=run_id)
+        if record is None:
+            raise click.ClickException(
+                f"no run record for {symbol.upper()} {venue}"
+                + (f" / {run_id}" if run_id else ""))
+        answer_text = record.get("answer_text")
+        if "answer_text" not in record and "schema_version" not in record:
+            # Only unversioned legacy payloads without a frozen field may
+            # be re-rendered. A canonical NULL means none was frozen.
+            from market_service.nooa_harness.engine.core.answer import answer_from_record
 
-    async def _run() -> dict[str, Any] | None:
-        return (await _load_run_record(symbol, venue, run_id=run_id))[1]
+            answer_text = answer_from_record(record)
+        if not isinstance(answer_text, str) or not answer_text.strip():
+            raise click.ClickException(
+                "run record carries no authored answer text (none was frozen; "
+                "`inference read` shows the record)")
+        return answer_text
 
-    record = asyncio.run(_run())
-    if record is None:
-        raise click.ClickException(
-            f"no run record for {symbol.upper()} {venue}"
-            + (f" / {run_id}" if run_id else ""))
-    answer_text = record.get("answer_text")
-    if not answer_text:
-        answer_text = answer_from_record(record)
-    if answer_text is None:
-        raise click.ClickException(
-            "run record carries no authored answer (the cycle degraded or "
-            "failed before authoring — `inference read` shows the record)")
-    click_echo(answer_text)
+    with redirect_stdout(sys.stderr):
+        answer = asyncio.run(_run())
+    # Do not let Click strip bytes from the frozen text on a piped stdout.
+    click_echo(answer, color=True)
 
 
 @inference_group.command("read")

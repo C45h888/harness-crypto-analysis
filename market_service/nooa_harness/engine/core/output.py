@@ -2,24 +2,77 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 
 from market_service.runtime.contracts import CanonicalOutput, normalize_confidence, validate_adjudication
 from . import context
 from ..config import LOOP_PASS_BUDGET, SUMMARY_MIN_CHARS
 from ..controller import ScenarioEvalStatus
 from ..evidence import comparison_horizon, comparison_status, evidence_rows
-from ..fsm import GovernanceEvent, GovernanceEventKind
+from ..fsm import GovernanceEventKind
 from ..kb import build_task_workflow, chain_status
-from ..schemas import coerce_turn, extract_narration_turn
+from ..json_wire import bounded_prompt_json
+from ..schemas import TurnKind
 from ..ledger import LedgerKind, ledger_rows, record_entry, record_finding
 from ..loop_states import LoopStep, LoopTag, NestedLoop, SubLoop
 from .. import gates
 
 log = logging.getLogger(__name__)
+
+
+_DeliveryStatus = Literal["no_answer", "render_failed", "host_handoff", "sink_acknowledged", "sink_failed"]
+
+
+def delivery_receipt(status: _DeliveryStatus, *, error: str | None = None) -> dict[str, Any]:
+    """Report the answer carried in the cycle return, not what the host does with it.
+
+    A configured sink acknowledges by returning (or completing its awaitable)
+    without raising. The compatibility field ``delivered`` means that same
+    acknowledgment; no sink, persistence, or CLI stdout can imply it.
+    """
+    available = status in ("host_handoff", "sink_acknowledged", "sink_failed")
+    acknowledged = status == "sink_acknowledged"
+    return {
+        "status": status,
+        "available": available,
+        "host_handoff": available,
+        "sink_acknowledged": acknowledged,
+        "delivered": acknowledged,
+        "error": error,
+    }
+
+
+async def _publish_answer(
+    engine: Any, pending: CanonicalOutput, *, authored: bool,
+) -> tuple[CanonicalOutput, dict[str, Any]]:
+    """Freeze once; offer those exact bytes to a sink only if one was injected."""
+    if not authored:
+        return pending, delivery_receipt("no_answer")
+
+    answer_struct = None
+    try:
+        from .answer import answer_inputs_from_record, compose_answer_structured, render_answer
+
+        answer_struct = compose_answer_structured(*answer_inputs_from_record(pending.to_dict()))
+        answer_text = render_answer(answer_struct)
+        if not isinstance(answer_text, str) or not answer_text.strip():
+            raise ValueError("renderer returned no answer text")
+    except Exception as exc:
+        log.exception("answer render failed")
+        return replace(pending, answer=answer_struct), delivery_receipt(
+            "render_failed", error=f"{type(exc).__name__}: {exc}")
+
+    frozen = replace(pending, answer_text=answer_text, answer=answer_struct)
+    if engine.answer_sink is None:
+        return frozen, delivery_receipt("host_handoff")
+    try:
+        await engine._deliver_answer(answer_text)
+    except Exception as exc:
+        log.exception("answer sink failed")
+        return frozen, delivery_receipt("sink_failed", error=f"{type(exc).__name__}: {exc}")
+    return frozen, delivery_receipt("sink_acknowledged")
 
 
 def build_output_frame(
@@ -32,9 +85,9 @@ def build_output_frame(
 
     The fact surface the agent authors its output ON (the relaxed loop's
     determinism layer): every citable home of THIS run (tool heads actually
-    dispatched — memory.* excluded, memory is never evidence — plus the
-    deterministic_state keyspace and the ledger/digest namespaces), the
-    collapse vectors the material carries, the known-null fields (null
+    dispatched — memory.* excluded, memory is never evidence — plus exact
+    deterministic_state scalars), the collapse vectors the material carries,
+    the known-null fields (null
     discipline), the adjudicated choice carried from the validation gate,
     and whether the ΔP citation is compulsory (CONDITIONAL — only when the
     directive bears targets/invalidations).
@@ -278,14 +331,14 @@ async def run_output(
         directive_block = (
             "TASK (the question this output answers):\n" f"{task[:2_000]}\n\n"
             "TASK DIRECTIVE (the bound deterministic parse):\n"
-            f"{json.dumps(task_directive, default=str)[:6_000]}\n\n"
+            f"{bounded_prompt_json(task_directive, 6_000)}\n\n"
         )
     scenario_facts = deterministic_state.get("scenario_facts") or {}
     if scenario_facts:
         directive_block += (
             "SCENARIO CONTRACT + EVALUATION (the exact question and the exact "
             "dispatched answer — echo these; never re-scope in composition):\n"
-            f"{json.dumps(scenario_facts, default=str)[:6_000]}\n\n"
+            f"{bounded_prompt_json(scenario_facts, 6_000)}\n\n"
         )
     # Loop-surface completion (verdict recall): the adjudication decision
     # rows travel with synthesis so composition conforms to the weighed
@@ -424,7 +477,7 @@ async def run_output(
             # fixes ITS OWN output — the engine never rewrites its words.
             from .synthesize import _one_call
             from ..kb import compose_correction_prompt
-            raw_fix = await _one_call(
+            fixed, _ = await _one_call(
                 engine, st,
                 compose_correction_prompt(
                     task=task, misses=list(hard), authored=authored,
@@ -432,14 +485,12 @@ async def run_output(
                                       ("hypothesis", "hypothesis_probabilities", "scenario")
                                       if staged_final.get(key) is not None},
                     frame_block=directive_block + frame_block, memory_block=memory_block,
-                ),
+                ), TurnKind.CORRECTION,
             )
-            if raw_fix is not None:
-                fixed = coerce_turn(extract_narration_turn(raw_fix)[0])
-                if isinstance(fixed, dict):
-                    correction_used = True
-                    authored, _fix_dropped, shape_misses = prepare(fixed)
-                    _dropped += _fix_dropped
+            if fixed is not None:
+                correction_used = True
+                authored, _fix_dropped, shape_misses = prepare(fixed)
+                _dropped += _fix_dropped
         hard, findings, conflicts = check(authored, shape_misses, final_pass=True)
         parsed_final = authored
         authored_shipped = True
@@ -542,7 +593,7 @@ async def run_output(
     # render allowlist. Canonical numeric truth still lives in calculations;
     # these are the agent's judged readings, kept verbatim.
     for _judged_key in ("forward_scenario", "hypothesis_evidence"):
-        _judged_val = parsed_final.get(_judged_key)
+        _judged_val = staged_final.get(_judged_key)
         if _judged_val is not None:
             interpretation[_judged_key] = _judged_val
     # Pass C: hypothesis formed from the track's own evidence + calc.* tools
@@ -661,40 +712,26 @@ async def run_output(
         if _material is None:
             answer_fallback = "no answer material (no authored ship)"
         else:
-            raw_answer = await _one_call(
+            verbal, answer_turn = await _one_call(
                 engine, st,
                 compose_answer_prompt(
                     material=_material, frame_block=frame_block,
                     memory_block=memory_block,
-                ),
+                ), TurnKind.ANSWER,
             )
-            if raw_answer is None:
-                answer_fallback = (
-                    "answer turn unrun (pass budget spent or transport failure)")
+            if verbal is None:
+                answer_fallback = ("unparseable answer turn" if answer_turn and answer_turn.status == "rejected"
+                                   else "answer turn unrun (pass budget spent or transport failure)")
             else:
-                try:
-                    verbal = extract_narration_turn(raw_answer, fields={
-                        "summary_claims", "limitation_claims", "summary", "scenario_rationale",
-                        "model_separation", "limitations",
-                    })[0]
-                except Exception:
-                    verbal = None
-                if not isinstance(verbal, dict):
-                    answer_fallback = "unparseable answer turn"
-                else:
-                    if verbal.pop("tool_calls", None):
-                        log.warning(
-                            "answer turn: tool_calls dropped (non-agentic)")
-                    interpretation, rewrite_rejected = ground_final_prose(
-                        interpretation, catalog, scenario_rationale=scenario_rationale,
-                        rewrite=verbal,
-                    )
-                    if rewrite_rejected:
-                        answer_fallback = ("answer prose not grounded; kept checked "
-                                           + ", ".join(rewrite_rejected))
-                    elif ("summary" in foundation_replaced and not verbal.get("summary_claims")
-                          and not str(verbal.get("summary") or "").strip()):
-                        answer_fallback = "authored summary not grounded; kept checked fallback"
+                interpretation, rewrite_rejected = ground_final_prose(
+                    interpretation, catalog, scenario_rationale=scenario_rationale, rewrite=verbal,
+                )
+                if rewrite_rejected:
+                    answer_fallback = ("answer prose not grounded; kept checked "
+                                       + ", ".join(rewrite_rejected))
+                elif ("summary" in foundation_replaced and not verbal.get("summary_claims")
+                      and not str(verbal.get("summary") or "").strip()):
+                    answer_fallback = "authored summary not grounded; kept checked fallback"
     # The verbalization spent the fourth output pass: re-sync the handoff
     # counters so the cycle meta reports what the loop actually spent.
     llm_calls = st.llm_calls
@@ -727,15 +764,13 @@ async def run_output(
     )
 
     # --- OUTPUT PLACEMENT (C2 canonical path) ---
-    # The deliverable is THE ANSWER (canonical-output doctrine): compose it
-    # from the record that ships, DELIVER it to its surface (confirmation =
-    # the call returns), then PLACE the canonical output row (bookkeeping).
-    # PLACEMENT = deliver + confirm; SETTLE gates on delivery confirmation +
-    # recorded verdicts — never on a store write. Placement failures are
-    # RECORDED as run_record_errors and never block settlement.
+    # Freeze the answer once for the host, any configured sink, and the stores.
+    # Only the sink can acknowledge transport. Record writes are independent
+    # bookkeeping: their failures must neither imply nor veto publication.
     context.set_terminal(deterministic_state, "pending_settlement")
     from ..projections import build_artifact_state as _project
     deterministic_state.update(_project(deterministic_state, controller))
+    runtime_receipt = st.runtime.snapshot()
     pending = CanonicalOutput.create(
         symbol=engine.symbol, venue=engine.venue,
         generated_at=generated_at, completed_at=context._utc_now_iso(),
@@ -760,6 +795,7 @@ async def run_output(
         run_record={
             "deterministic_state": dict(deterministic_state),
             "capability_log": list(capability_log),
+            "runtime": runtime_receipt,
             "errors": [],
         },
         task=str(task or "")[:200] or None,
@@ -767,119 +803,84 @@ async def run_output(
         session_id=engine.session_id,
     )
 
-    # --- DELIVER (the answer reaches its surface; render failure counts) ---
-    answer_text, answer_struct = None, None
-    delivery_error = None
-    try:
-        if authored_shipped:
-            from .answer import answer_inputs_from_record, compose_answer_structured, render_answer
-
-            answer_struct = compose_answer_structured(
-                *answer_inputs_from_record(pending.to_dict()))
-            answer_text = render_answer(answer_struct)
-            await engine._deliver_answer(answer_text)
-    except Exception as exc:
-        log.exception("answer delivery failed")
-        delivery_error = f"{type(exc).__name__}: {exc}"
-    delivery_ok = answer_text is not None and delivery_error is None
-    no_answer = not authored_shipped
-    # A synthesis degrade can close the cycle with diagnostics, but is not a
-    # successful answer delivery. A failed render or sink is still terminal.
-    output = replace(pending, answer_text=answer_text, answer=answer_struct)
+    output, delivery = await _publish_answer(engine, pending, authored=authored_shipped)
+    delivery_error = delivery["error"]
 
     # --- PLACE (the canonical output row: run-record bookkeeping) ---
-    placement = await engine._place_output(output)
     from .runner import run_record_errors_of
+
+    placement = await engine._place_output(output)
     run_record_errors = run_record_errors_of(placement)
 
-    # --- AGENT MEMORY (the agent owns it) ---
-    # The agent writes its own memory through the memory.* tools, in flight, at
-    # the moment it decides to. The engine does NOT dispose memory: there is no
-    # proposal queue and no post-hoc write here. The MEMORY sub-loop still
-    # closes the OUTPUT traversal.
-    controller, _ = context._must_govern(
-        controller, GovernanceEventKind.OPEN_SUBLOOP, SubLoop.MEMORY
-    )
-    # Canonical receipt: the OUTPUT loop's four sub-loops closed. The final
-    # terminal is recorded separately (deterministic_state["terminal"] +
-    # loop_traversal); this receipt records the WORK, not the SETTLE transition.
-    gates.close_loop(
-        deterministic_state, loop=NestedLoop.OUTPUT, sub_loop=SubLoop.MEMORY,
-        disposition=(gates.GateDisposition.SKIPPED if no_answer else
-                     gates.GateDisposition.COMPLETED if delivery_ok else
-                     gates.GateDisposition.REFUSED),
-        steps=(LoopStep.ASSEMBLE, LoopStep.GROUND,
-               LoopStep.UNDERSTAND_SURFACE, LoopStep.LOCATE_OUTPUT,
-               LoopStep.PERSIST)
-              + ((LoopStep.CONFIRM,) if delivery_ok else ())
-              + (LoopStep.PROPOSE, LoopStep.RESOLVE, LoopStep.SETTLE),
-        payload={"delivered": delivery_ok,
-                 "run_record": "errors" if run_record_errors else "recorded"},
-        refs=(output.run_id,),
-        segment=getattr(output, "run_id", None),
-    )
-    controller, _ = context._must_govern(
-        controller, GovernanceEventKind.COMPLETE_SUBLOOP
-    )
-
-    # --- SETTLE (delivery confirmation + projections recorded) ---
-    # Receipts/findings are no longer state: derive the permanent artifact
-    # projections from the ledger rows written this cycle.
-    from ..projections import build_artifact_state
-    deterministic_state.update(build_artifact_state(deterministic_state, controller))
+    # MEMORY is an ordered, passive close (agent memory is written in flight).
+    # Headless handoff and diagnostic/no-answer can settle without transport
+    # acknowledgment. A render or configured-sink failure still terminates.
+    visits = ("composition", "architecture", "placement")
     final_terminal = "delivery_failed" if delivery_error else "settled"
-    context.set_terminal(deterministic_state, final_terminal)
-    deterministic_state["persistence"] = placement
-    deterministic_state.update(build_artifact_state(deterministic_state, controller))
-    output = replace(
-        output,
-        terminal=final_terminal,
-        run_record={
-            "deterministic_state": dict(deterministic_state),
-            "capability_log": list(capability_log),
-            "errors": list(run_record_errors),
-        },
-    )
-    if delivery_ok or no_answer:
-        # The relaxed synthesis fallback still settles the validated run;
-        # only delivery_ok represents an answer reaching its surface.
+    governance_denial = None
+    memory_closed = False
+    try:
         controller, _ = context._must_govern(
-            controller, GovernanceEventKind.SETTLE
+            controller, GovernanceEventKind.OPEN_SUBLOOP, SubLoop.MEMORY
         )
-    if final_terminal != "settled" and controller.terminal is None:
-        controller = controller.advance(
-            context.failure_event("delivery_failed")
-        )
+        visits += ("memory",)
+        controller, _ = context._must_govern(controller, GovernanceEventKind.COMPLETE_SUBLOOP)
+        memory_closed = True
+        if delivery_error:
+            controller = controller.advance(context.failure_event("delivery_failed"))
+        else:
+            controller, _ = context._must_govern(controller, GovernanceEventKind.SETTLE)
+    except context.GovernanceDenied as exc:
+        # The sink may already have acknowledged. Keep the same run and
+        # publication receipt rather than returning a second, answerless row.
+        governance_denial = str(exc)
+        final_terminal = "infra_failed"
+        controller = (exc.controller or controller).advance(context.failure_event(final_terminal))
+        record_finding(deterministic_state, "governance_denial", governance_denial,
+                       segment=getattr(ctx, "task_id", None))
+
     terminal = controller.terminal.value if controller.terminal else final_terminal
-    # Placement is complete only after the deliver/confirm path ran.  MEMORY
-    # was completed above and cannot be claimed by a planned tuple.
+    if memory_closed:
+        gates.close_loop(
+            deterministic_state, loop=NestedLoop.OUTPUT, sub_loop=SubLoop.MEMORY,
+            disposition=(gates.GateDisposition.REFUSED if terminal != "settled" else
+                         gates.GateDisposition.COMPLETED if delivery["available"] else
+                         gates.GateDisposition.SKIPPED),
+            steps=(LoopStep.ASSEMBLE, LoopStep.GROUND,
+                   LoopStep.UNDERSTAND_SURFACE, LoopStep.LOCATE_OUTPUT, LoopStep.PERSIST)
+                  + ((LoopStep.CONFIRM,) if delivery["sink_acknowledged"] else ())
+                  + (LoopStep.PROPOSE, LoopStep.RESOLVE)
+                  + ((LoopStep.SETTLE,) if terminal == "settled" else ()),
+            payload={"delivered": delivery["delivered"], "delivery_status": delivery["status"],
+                     "run_record": "errors" if run_record_errors else "recorded"},
+            refs=(output.run_id,), segment=output.run_id,
+        )
+
     controller = controller.record_loop_visit(
-        "output", passes_per_loop.get("output", 0),
-        ("composition", "architecture", "placement", "memory"),
-        completed=terminal == "settled" and delivery_ok,
+        "output", passes_per_loop.get("output", 0), visits,
+        completed=terminal == "settled" and delivery["available"],
     )
     ctx.controller = controller
     context.set_terminal(deterministic_state, terminal)
-    deterministic_state.update(build_artifact_state(deterministic_state, controller))
+    deterministic_state["persistence"] = placement
+    deterministic_state.update(_project(deterministic_state, controller))
     output = replace(
         output,
         terminal=terminal,
         run_record={
             "deterministic_state": dict(deterministic_state),
             "capability_log": list(capability_log),
+            "runtime": runtime_receipt,
             "errors": list(run_record_errors),
         },
     )
-    # Refresh the canonical row once more with the terminal and complete FSM
-    # trace (best-effort bookkeeping — recorded, never blocking).
-    placement["final_trace"] = await engine._finalize_output(output)
-    run_record_errors = run_record_errors + run_record_errors_of(
-        placement["final_trace"])
-    # Honest reporting: the verdict describes the object that ships — and
-    # whether the deliverable actually reached its surface.
+    # Refresh the same row and projection. The result of that write is a
+    # cycle receipt, not part of the record that was just written.
+    final_trace = await engine._finalize_output(output)
+    run_record_errors += run_record_errors_of(final_trace)
     if isinstance(final_validation, dict):
         final_validation = dict(final_validation)
-        final_validation["delivered"] = delivery_ok
+        final_validation["delivered"] = delivery["sink_acknowledged"]
         final_validation["prose_grounding"] = {
             "foundation_replaced": foundation_replaced,
             "answer_rejected": rewrite_rejected,
@@ -894,11 +895,10 @@ async def run_output(
         "task": task[:200] if task else None,
         "scenario": scenario,
         "terminal": terminal,
-        "answer": answer_text,
-        "delivery": {"delivered": delivery_ok, "error": delivery_error,
-                     **({"status": "no_answer"} if no_answer else {})},
+        "answer": output.answer_text,
+        "delivery": delivery,
         "run_record_errors": run_record_errors,
-        "unexecuted_tool_calls": list(st.unexecuted),
+        "unexecuted_tool_calls": st.runtime.unexecuted_names(),
         "llm_calls": llm_calls,
         "passes_per_loop": passes_per_loop,
         "comprehension_present": comprehension is not None,
@@ -908,8 +908,8 @@ async def run_output(
         "repairs": repairs_sent,
         "phase_coverage": {p: sorted(s) for p, s in controller.phase_coverage.items()},
         "final_validation": final_validation,
-        "persistence": placement,
+        "persistence": {**placement, "final_trace": final_trace},
     }
+    if governance_denial is not None:
+        cycle_meta["governance_denial"] = governance_denial
     return output, cycle_meta
-
-

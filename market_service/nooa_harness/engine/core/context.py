@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Mapping
 
 from market_service.nooa_harness.inference import execute_tool  # noqa: F401  (re-export: mock point)
+from market_service.nooa_harness.inference.tooling.registry import tool_homes
+from ..accounting import CycleAccounting, ModelTurn, RuntimeBudgetExceeded, cycle_accounting, turn_attempt_scope
 from ..controller import CycleController
 from ..fsm import GovernanceEvent, GovernanceEventKind, MembraneVerdict
 from ..llm import last_tier as _last_tier
 from ..ledger import record_finding
-from ..loop_states import NestedLoop, SubLoop, TaskIntent
+from ..schemas import TurnKind, extract_turn_candidate, project_turn
+from ..loop_states import NestedLoop, REGISTRY_HOME_LOOPS, SubLoop, TaskIntent
 from .chain import (
     POSITION_ORDER,
     chain_completion,
@@ -122,18 +126,26 @@ def _authorize_work(
     )
 
 
-def _must_authorize_work(
-    controller: CycleController,
-    *,
-    nested_loop: NestedLoop,
-    sub_loop: SubLoop | None = None,
+def authorize_tool_home(
+    controller: CycleController, canonical: str, *, plan_bound: bool = False,
 ) -> MembraneVerdict:
-    verdict = _authorize_work(
-        controller, nested_loop=nested_loop, sub_loop=sub_loop,
-    )
-    if not verdict.allowed:
-        raise GovernanceDenied(f"work denied: {verdict.reason}")
-    return verdict
+    """Require the tool's declared home AND a matching live observation."""
+    homes = tool_homes(canonical, plan_bound=plan_bound)
+    if not homes:
+        return MembraneVerdict(False, reason="no registered home for this invocation")
+    if controller.membrane is None or controller.observation is None:
+        return MembraneVerdict(False, reason="no governed tool observation")
+    for home_loop, home_sub_loop in homes:
+        nested = REGISTRY_HOME_LOOPS.get(home_loop)
+        if nested is None:
+            nested = NestedLoop(home_loop)
+        verdict = _authorize_work(controller, nested_loop=nested, sub_loop=SubLoop(home_sub_loop))
+        if verdict.allowed:
+            return verdict
+    active = controller.observation
+    position = f"{active.nested_loop.value}/{active.sub_loop.value if active.sub_loop else 'none'}"
+    allowed = ", ".join(f"{loop}/{sub}" for loop, sub in homes)
+    return MembraneVerdict(False, reason=f"{position} is not a tool home ({allowed})")
 
 
 
@@ -265,7 +277,10 @@ class CycleRuntimeState:
     })
     dispatched_in_pass: int = 0
     loop_tag: str = "evidence"
-    unexecuted: list[str] = field(default_factory=list)
+    runtime: CycleAccounting = field(default_factory=cycle_accounting)
+    proposal_turn_id: int | None = None
+    dispatch_origin: str = "model"
+    pending_handoff: dict[str, Any] | None = None
     task_reminder: str = ""
     scenario_reminder: str = ""
     # Model-visible scenario surface: carry findings + declaration state
@@ -343,12 +358,78 @@ class CycleRuntimeState:
             repairs_sent=self.repairs_sent,
             finalize_now=self.finalize_now,
             final_validation=self.final_validation,
-            unexecuted=list(self.unexecuted),
+            unexecuted=self.runtime.unexecuted_names(),
             tool_results=self.tool_results,
             comprehension=self.comprehension,
             passes_per_loop=dict(self.passes_per_loop),
             llm_tiers=list(self.llm_tiers),
         )
+
+
+_TOOL_TURNS = frozenset({TurnKind.EVIDENCE, TurnKind.REASONING, TurnKind.REPAIR, TurnKind.COLLAPSE})
+
+
+def parse_model_turn(st: CycleRuntimeState, turn: ModelTurn, raw: str, kind: TurnKind,
+                     ) -> tuple[dict[str, Any] | None, str, str]:
+    candidate, extraction = extract_turn_candidate(raw, kind)
+    parsed = project_turn(candidate, kind)
+    calls = candidate.get("tool_calls") if candidate is not None else None
+    shape = type(calls).__name__ if candidate is not None and "tool_calls" in candidate else "absent"
+    if isinstance(calls, list):
+        rejected = []
+        for call in calls:
+            if kind not in _TOOL_TURNS:
+                rejected.append((call, "tool_free_turn"))
+            elif not isinstance(call, dict) or not any(
+                isinstance(call.get(key), str) and call[key].strip() for key in ("name", "tool")
+            ):
+                rejected.append((call, "malformed_tool_call"))
+        if rejected:
+            batch = st.runtime.batch({"tool_calls": [call for call, _ in rejected]},
+                                     turn.stage, "model", turn.id)
+            for (_, row), (_, reason) in zip(batch, rejected, strict=False):
+                row.decide(turn.stage, "denied", reason)
+    elif calls is not None:
+        for _, row in st.runtime.batch({"tool_calls": [calls]}, turn.stage, "model", turn.id):
+            row.decide(turn.stage, "denied", "tool_calls_not_an_array")
+    turn.finish(parsed is not None, extraction)
+    return parsed, extraction, shape
+
+
+def adopt_turn(st: CycleRuntimeState, parsed: dict[str, Any], turn: ModelTurn) -> None:
+    st.parsed_current = parsed
+    st.proposal_turn_id = turn.id
+    st.turn_log.append(parsed)
+    st.controller = _mark_declared(st.controller, parsed)
+
+
+@contextmanager
+def temporary_tools(st: CycleRuntimeState, calls: list[dict[str, Any]], *,
+                    origin: str, turn_id: int | None = None):
+    """An attributed engine batch never replaces the model's active frame."""
+    previous = st.parsed_current, st.proposal_turn_id, st.dispatch_origin
+    try:
+        st.parsed_current = {"tool_calls": calls}
+        st.proposal_turn_id, st.dispatch_origin = turn_id, origin
+        yield st.parsed_current
+    finally:
+        st.parsed_current, st.proposal_turn_id, st.dispatch_origin = previous
+
+
+async def call_model_turn(engine: Any, st: CycleRuntimeState, turn: ModelTurn,
+                          prompt: str, *, recovery: bool = False, **options: Any) -> str:
+    """One transport pass of a logical turn; fallback attempts share its ID."""
+    with turn_attempt_scope(st.runtime, turn, recovery=recovery):
+        try:
+            raw = await engine._call_llm(prompt, **options)
+        except RuntimeBudgetExceeded:
+            turn.status = "budget_exhausted"
+            raise
+        except Exception:
+            turn.status = "transport_failed"
+            raise
+    turn.status = "received"
+    return raw
 
 
 def record_tier(st: CycleRuntimeState) -> None:
@@ -600,7 +681,8 @@ async def signal_and_route_failure(
 
 
 async def recover_narration_call(
-    engine: Any, ctx: Any, st: CycleRuntimeState, prompt: str, *, authoring: bool = False,
+    engine: Any, ctx: Any, st: CycleRuntimeState, prompt: str, *,
+    authoring: bool = False, turn: ModelTurn | None = None,
 ) -> str | None:
     """Bounded re-attempt of a failed LLM narration call (the RETRY remediation).
 
@@ -620,9 +702,14 @@ async def recover_narration_call(
         if not outcome.continue_cycle:
             return None
         try:
-            if authoring:
-                return await engine._call_llm(prompt, authoring=True)
-            return await engine._call_llm(prompt)
+            if turn is None:
+                turn = st.runtime.start_turn(st.loop_tag, "narration_recovery")
+            options = {"authoring": True} if authoring else {}
+            return await call_model_turn(engine, st, turn, prompt, recovery=True, **options)
+        except RuntimeBudgetExceeded as exc:
+            st.failure_kind = "budget_exhausted"
+            st.failure_detail = str(exc)
+            return None
         except Exception as exc:
             st.failure_kind = "narration_failed"
             st.failure_detail = f"{type(exc).__name__}: {exc}"

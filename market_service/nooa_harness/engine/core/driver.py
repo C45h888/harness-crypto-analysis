@@ -46,10 +46,11 @@ from ..kb import (
     build_output_format,
     build_system_prompt,
 )
-from ..schemas import coerce_turn, extract_narration_turn
+from ..accounting import RuntimeBudgetExceeded, StreamingUnavailable
+from ..schemas import TurnKind
 from ..controller import next_uncovered_phase
 from ..loop_states import (
-    LOOP_TAG_CROSSWALK, NestedLoop, REGISTRY_HOME_LOOPS, SubLoop, TaskIntent,
+    LOOP_TAG_CROSSWALK, NestedLoop, SubLoop, TaskIntent,
 )
 from .chain import (
     FORWARD_SCENARIO_TOOL,
@@ -119,7 +120,6 @@ from ..scenario_contract import render_status_block
 from market_service.nooa_harness.inference import (
     _normalize_tool_name,
     capability_log_entry,
-    tool_homes,
 )
 from ..config import (
     AGENTIC_MAX_LLM_TURNS,
@@ -388,7 +388,7 @@ class InferenceEngine:
         Signal B: when streaming is enabled, the turn goes over SSE with
         cadence supervision (heartbeats + progressive parse); stall
         verdicts surface as ``NarrationStalledError`` carrying cadence
-        evidence. Streaming unavailability (``RuntimeError``) falls back
+        evidence. Streaming unavailability before submission falls back
         to the buffered call — supervision degrades, the turn does not.
         """
         system = kb.AUTHORING_SYSTEM_PROMPT if authoring else self._system_prompt_cache.get()
@@ -400,7 +400,7 @@ class InferenceEngine:
                     engine=self,
                     authoring=authoring,
                 )
-            except RuntimeError:
+            except StreamingUnavailable:
                 log.debug("streaming unavailable; buffered narration fallback")
         return await call_narration_llm(
             self.llm, user_prompt,
@@ -422,28 +422,43 @@ class InferenceEngine:
         """Dispatch ``st.parsed_current``'s tool_calls under the pass ceiling.
 
         Operates against the same per-round cap the agent's contract sees
-        (MAX_DISPATCHES_PER_PASS); overflow is named on ``unexecuted``,
-        never silently dropped. Each candidate is routed through the FSM
-        (work authorization + redundancy suppression) and recorded back
-        on the controller as a successor.
+        (MAX_DISPATCHES_PER_PASS); each bounded proposal gets a disposition.
+        Only an authorized executor invocation can produce a tool outcome.
         """
         st._round_had_execution = False  # type: ignore[attr-defined]
+        st._round_results = {}  # type: ignore[attr-defined]
         tool_calls = st.parsed_current.get("tool_calls")
         if not (isinstance(tool_calls, list) and tool_calls):
             return
-        dict_calls = [c for c in tool_calls if isinstance(c, dict)]
-        # Malformed tool-call SHAPES are no longer silently dropped. Shapes that
-        # carry a NAME are SALVAGED for the deterministic mirror (the TOOL
-        # worker), which re-runs them through the authorized dispatch path.
-        _dropped = [c for c in tool_calls if not isinstance(c, dict)]
-        if _dropped:
+        # Tags identify the stage for budgets and receipts, not authorization.
+        try:
+            expected_loop, _ = LOOP_TAG_CROSSWALK[st.loop_tag]
+        except KeyError:
+            raise context.GovernanceDenied(
+                f"unknown loop_tag {st.loop_tag!r}: no FSM crosswalk",
+                controller=st.controller,
+            ) from None
+        observation = st.controller.observation
+        if observation is not None and observation.nested_loop is not expected_loop:
+            raise context.GovernanceDenied(
+                f"tool batch for {st.loop_tag!r} disagrees with live {observation.nested_loop.value!r}",
+                controller=st.controller,
+            )
+        stage = st.loop_tag
+        pending = [(call, proposal) for call, proposal in st.runtime.batch(
+            st.parsed_current, stage, st.dispatch_origin, st.proposal_turn_id,
+        ) if proposal.status == "pending"]
+        dict_calls = [(call, proposal) for call, proposal in pending if isinstance(call, dict)]
+        for call, proposal in pending:
+            if isinstance(call, dict):
+                continue
+            proposal.decide(stage, "denied", "tool_call_not_an_object")
             st.capability_log.append(capability_log_entry(
-                "tool.parse_failed:shape",
-                {"symbol": self.symbol, "venue": self.venue},
-                "error",
-                detail={"reason": "tool_call_not_an_object", "count": len(_dropped)},
+                "tool.parse_failed:shape", self.scope.as_scope_dict(), "error",
+                detail={"reason": "tool_call_not_an_object", "proposal_id": proposal.id},
             ))
-        _malformed: list[dict[str, Any]] = []
+        if not dict_calls:
+            return
         # Phase G4 (budget governance): the ceiling is adjudicated by the
         # BUDGET gate (gates.py — governance-owned verdict over config-owned
         # numbers), never decided inline. A refused gate is a finding that
@@ -461,31 +476,31 @@ class InferenceEngine:
             gates.record_verdict(_budget, st)
             for reason in _budget.reasons:
                 log.warning("budget gate refused: %s", reason)
-            for call in dict_calls:
-                raw_name = str(call.get("name") or call.get("tool") or "").strip()
-                if raw_name:
-                    st.unexecuted.append(raw_name)
+            for _, proposal in dict_calls:
+                proposal.decide(stage, "skipped", "tool_round_budget")
             return
         pass_remaining = MAX_DISPATCHES_PER_PASS - st.dispatched_in_pass
-        # The canonical per-round cap is enforced here; overflow is named on
-        # unexecuted, never silently dropped.
         to_execute = dict_calls[:pass_remaining]
-        for call in dict_calls[pass_remaining:]:
-            raw_name = str(call.get("name") or call.get("tool") or "").strip()
-            if raw_name:
-                st.unexecuted.append(raw_name)
-                log.warning("pass ceiling: deferring %s to unexecuted", raw_name)
+        for _, proposal in dict_calls[pass_remaining:]:
+            proposal.decide(stage, "skipped", "batch_limit")
         if not to_execute:
             return
         st.tool_rounds_used += 1
         round_results: dict[str, Any] = {}
         halted_tool = (st.chain_halt or {}).get("tool") if st.loop_tag == "reasoning" else None
         reform_attempted = False
-        assembly_halted = False
         cycle_scope = self.scope.as_scope_dict()
-        for index, call in enumerate(to_execute):
+        for index, (call, proposal) in enumerate(to_execute):
             raw_name = str(call.get("name", ""))
-            canonical = _normalize_tool_name(raw_name) or raw_name
+            canonical = _normalize_tool_name(raw_name)
+            if canonical is None:
+                st.capability_log.append(capability_log_entry(
+                    "tool.unknown", cycle_scope, "denied",
+                    detail={"attempted": raw_name[:128], "reason": "unregistered_tool"},
+                ))
+                st.dispatched_in_pass += 1
+                proposal.decide(stage, "denied", "unregistered_tool")
+                continue
             if halted_tool is not None and (canonical != halted_tool or reform_attempted):
                 st.capability_log.append(capability_log_entry(
                     f"tool.out_of_position:{canonical}",
@@ -493,23 +508,19 @@ class InferenceEngine:
                     detail={"reason": "track_halted", "halted_tool": halted_tool},
                 ))
                 st.dispatched_in_pass += 1
-                if raw_name and raw_name not in st.unexecuted:
-                    st.unexecuted.append(raw_name)
+                proposal.decide(stage, "denied", "track_halted")
                 round_results.setdefault(canonical, None)
                 continue
-            try:
-                args = dict(call.get("args") or {})
-            except (TypeError, ValueError):
-                # Do not salvage a malformed halt re-call to default args.
-                # Outside reformulation the mirror can salvage the intent.
-                if raw_name.strip() and halted_tool is None:
-                    _malformed.append({"name": raw_name, "args": {}})
+            raw_args = call.get("args", {})
+            if not isinstance(raw_args, dict):
+                proposal.decide(stage, "denied", "args_not_an_object")
                 st.capability_log.append(capability_log_entry(
-                    f"tool.parse_failed:{raw_name or '?'}",
-                    {"symbol": self.symbol, "venue": self.venue},
-                    "error", detail={"reason": "args_not_an_object"},
+                    f"tool.parse_failed:{raw_name or '?'}", cycle_scope, "error",
+                    detail={"reason": "args_not_an_object", "proposal_id": proposal.id},
                 ))
+                st.dispatched_in_pass += 1
                 continue
+            args = dict(raw_args or {})
             # The host binds the market identity for the whole cycle. A
             # mismatch is a denied proposal, not a tool outcome or evidence.
             # The failure-substrate mirror also re-enters this dispatch path.
@@ -525,8 +536,7 @@ class InferenceEngine:
                     detail={"reason": "scope_mismatch", "requested": requested_scope},
                 ))
                 st.dispatched_in_pass += 1
-                if raw_name and raw_name not in st.unexecuted:
-                    st.unexecuted.append(raw_name)
+                proposal.decide(stage, "denied", "scope_mismatch")
                 round_results.setdefault(canonical, None)
                 continue
             # Normalize equivalent inputs before downstream tick/store lookups.
@@ -555,8 +565,7 @@ class InferenceEngine:
                 )
                 st.dispatched_in_pass += 1
                 st.capability_log.append(cadence_log)
-                if raw_name and raw_name not in st.unexecuted:
-                    st.unexecuted.append(raw_name)
+                proposal.decide(stage, "denied", "cadence_args_out_of_vocabulary")
                 round_results[canonical] = None
                 continue
             if canonical == "calc.hypothesis.test":
@@ -591,8 +600,7 @@ class InferenceEngine:
                     f"tool.out_of_position:{canonical}", cycle_scope, "denied",
                     detail={"reason": "forecast_requires_interpret_position"},
                 ))
-                if raw_name not in st.unexecuted:
-                    st.unexecuted.append(raw_name)
+                proposal.decide(stage, "denied", "forecast_requires_interpret_position")
                 continue
             # Hard-track positions (reasoning only): a tool belonging to a
             # LATER position than the active one is denied as an
@@ -600,7 +608,7 @@ class InferenceEngine:
             # classified (no controller outcome: no work was requested of
             # the deterministic plane, so there is nothing to classify and
             # the tool stays NOT_CALLED until its position is active).
-            # Named on unexecuted: it is genuinely pending, not dropped.
+            # An out-of-position denial is final for this proposal, not a queue.
             if (st.loop_tag == "reasoning" and st.chain_halt is None
                     and st.reason_position < len(POSITION_ORDER)):
                 active_position = POSITION_ORDER[st.reason_position]
@@ -618,8 +626,7 @@ class InferenceEngine:
                     )
                     st.dispatched_in_pass += 1
                     st.capability_log.append(oop_log)
-                    if raw_name and raw_name not in st.unexecuted:
-                        st.unexecuted.append(raw_name)
+                    proposal.decide(stage, "denied", "later_track_position")
                     round_results[canonical] = None
                     continue
             # Phase 1 (staged ANALYSIS): DATA-READY preconditions gate the
@@ -644,75 +651,19 @@ class InferenceEngine:
                     )
                     st.dispatched_in_pass += 1
                     st.capability_log.append(pre_log)
-                    if raw_name and raw_name not in st.unexecuted:
-                        st.unexecuted.append(raw_name)
+                    proposal.decide(stage, "denied", "data_not_ready")
                     round_results[canonical] = None
                     continue
-            # Phase S-1 (docs/STATE_CHARTER_SPEC.md): ONE crosswalk in the
-            # loop-identity owner (loop_states.LOOP_TAG_CROSSWALK) resolves
-            # the runtime loop tag to its FSM (NestedLoop, SubLoop)
-            # observation. The per-map silent default that authorized an
-            # UNKNOWN tag as REASONING is REMOVED — an unknown loop tag is a
-            # governance error (the orchestration membrane routes it), never
-            # an invented authorization.
-            try:
-                expected_loop, expected_sub_loop = LOOP_TAG_CROSSWALK[st.loop_tag]
-            except KeyError:
-                raise context.GovernanceDenied(
-                    f"unknown loop_tag {st.loop_tag!r}: no FSM crosswalk — "
-                    "refusing to authorize work under an invented observation"
-                ) from None
-            # The dispatch registry owns the allowed work homes; the FSM owns
-            # whether the current observation is one of them.  A model cannot
-            # move a tool into a convenient phase by naming it differently.
-            # Registry home names (comprehension/evidence) resolve to the
-            # merged CONTEXT loop via the charter's REGISTRY_HOME_LOOPS table.
-            authorization = None
-            last_denial = None
-            for home_loop, home_sub_loop in tool_homes(canonical):
-                home_nested_loop = REGISTRY_HOME_LOOPS.get(home_loop)
-                if home_nested_loop is None:
-                    try:
-                        home_nested_loop = NestedLoop(home_loop)
-                    except ValueError:
-                        continue
-                try:
-                    home_sub_loop_enum = SubLoop(home_sub_loop)
-                except ValueError:
-                    continue
-                candidate = context._authorize_work(
-                    st.controller,
-                    nested_loop=home_nested_loop,
-                    sub_loop=home_sub_loop_enum,
-                )
-                if candidate.allowed:
-                    authorization = candidate
-                    break
-                last_denial = candidate
-            if authorization is None and canonical == "calc.discipline.audit":
-                authorization = last_denial  # the registered validation homes are exclusive
-            if authorization is None:
-                authorization = context._authorize_work(
-                    st.controller,
-                    nested_loop=expected_loop,
-                    sub_loop=expected_sub_loop,
-                )
+            authorization = context.authorize_tool_home(st.controller, canonical)
             if not authorization.allowed:
-                # The FSM is the work boundary.  A model request made from the
-                # wrong loop becomes an explicit finding and is never dispatched.
-                tool_log = capability_log_entry(
-                    f"tool.denied:{canonical}",
-                    {"symbol": self.symbol, "venue": self.venue},
-                    "denied",
+                # A proposal denial is not a tool outcome, cannot earn credit,
+                # and must not overwrite the last admitted reading for this tool.
+                st.capability_log.append(capability_log_entry(
+                    f"tool.denied:{canonical}", cycle_scope, "denied",
                     detail={"reason": "unauthorized_loop_work", "fsm": authorization.reason},
-                )
+                ))
                 st.dispatched_in_pass += 1
-                st.capability_log.append(tool_log)
-                st.controller = st.controller.record_outcome(
-                    canonical, tool_log, None, raw_name=raw_name, args=args,
-                )
-                round_results[canonical] = None
-                st.accumulated_tool_results[canonical] = None
+                proposal.decide(stage, "denied", "unauthorized_loop_work")
                 continue
             # Controller authority: redundant re-dispatch of a tool with
             # IDENTICAL args that already refused this cycle is suppressed
@@ -753,14 +704,17 @@ class InferenceEngine:
                     canonical, _supp_log, None, raw_name=raw_name, args=args,
                 )
                 st.dispatched_in_pass += 1
+                proposal.decide(stage, "suppressed", "refused_deterministically")
                 round_results.setdefault(canonical, None)
                 # A suppressed call is not evidence and cannot erase an
                 # earlier success (e.g. the successful halt reformulation).
                 continue
+            if not st.runtime.start_tool(proposal, stage):
+                st.dispatched_in_pass += 1
+                continue
             if halted_tool is not None:
                 reform_attempted = True
             try:
-                st._round_had_execution = True  # type: ignore[attr-defined]
                 result, tool_log = await context.execute_tool(
                     self.store, raw_name, args, postgres=self.postgres,
                     memory=self.memory, settings=self.settings, venue=self.venue,
@@ -776,7 +730,13 @@ class InferenceEngine:
                     detail=f"{type(exc).__name__}: {exc}",
                 )
             st.dispatched_in_pass += 1
-            st.capability_log.append(tool_log)
+            proposal.executor_result = str(tool_log.get("result") or "unknown")
+            detail = tool_log.get("detail")
+            if isinstance(detail, dict) and detail.get("status") == "refused":
+                proposal.executor_result = "refused"
+            if proposal.executor_result != "denied":
+                st._round_had_execution = True  # type: ignore[attr-defined]
+            st.capability_log.append({**tool_log, "proposal_id": proposal.id})
             # Hard-track hits: an executed in-position tool call counts
             # toward its position's ≥1-dispatch floor (denials and errors
             # never count — only real executions do).
@@ -862,25 +822,11 @@ class InferenceEngine:
                     and chain_halt_for(st.controller.outcomes, "assemble") is not None):
                 # The foundational refusal stops this batch, not just the next
                 # pass. Record the remaining work without executing it.
-                assembly_halted = True
-                for pending in to_execute[index + 1:]:
-                    name = str(pending.get("name") or pending.get("tool") or "").strip()
-                    if name and name not in st.unexecuted:
-                        st.unexecuted.append(name)
+                for _, not_run in to_execute[index + 1:]:
+                    not_run.decide(stage, "skipped", "foundation_refused")
                 break
         st.tool_results.update(round_results)
         st._round_results = round_results  # type: ignore[attr-defined]
-        # Deterministic output mirror: a malformed intended call is SALVAGED and
-        # re-dispatched through the failure node (the TOOL worker mirrors it via
-        # the authorized path), so its result lands in the outcome ledger. The
-        # `_mirroring` guard stops the mirrored round from re-salvaging itself.
-        if _malformed and not assembly_halted and not getattr(st, "_mirroring", False):
-            st.tool_intent = {"tool_calls": _malformed}  # type: ignore[attr-defined]
-            st.failure_kind = "tool_parse_failed"
-            st.failure_detail = f"{len(_malformed)} malformed tool call(s)"
-            # None ⇒ resolved (mirror ran, results present); else escalation,
-            # and the caller's `if st.failure_kind: …terminate` writes it once.
-            await context.recover_tool_failure(self, ctx, st)
 
     async def _followup_turn(self, ctx: Any, st: CycleRuntimeState) -> dict[str, Any] | None:
         """One follow-up LLM turn for ``st.loop_tag``. Returns parsed or None.
@@ -1102,9 +1048,21 @@ class InferenceEngine:
                     "result": "ok",
                     "detail": {"bound_target": _vt, "bound_horizon": _vh},
                 })
+        kind = (TurnKind.AUTHORING if authoring else {
+            "evidence": TurnKind.EVIDENCE, "reasoning": TurnKind.REASONING,
+            "validation": TurnKind.REPAIR,
+        }[st.loop_tag])
         try:
-            raw_next = await self._call_llm(user_prompt_next, authoring=authoring)
+            turn = st.runtime.start_turn(st.loop_tag, kind.value)
+        except RuntimeBudgetExceeded as exc:
+            st.failure_kind, st.failure_detail = "budget_exhausted", str(exc)
+            return None
+        try:
+            raw_next = await context.call_model_turn(self, st, turn, user_prompt_next, authoring=authoring)
             context.record_tier(st)
+        except RuntimeBudgetExceeded as exc:
+            st.failure_kind, st.failure_detail = "budget_exhausted", str(exc)
+            return None
         except Exception as exc:
             log.exception("pass narration round failed; dispatching to the failure node")
             # Cause-carrying kinds: Signal B stall verdicts route as their
@@ -1128,17 +1086,14 @@ class InferenceEngine:
             # `if st.failure_kind: return run_runtime_failure(...)` writes the
             # terminal exactly once.
             raw_next = await context.recover_narration_call(
-                self, ctx, st, retry_prompt, authoring=authoring,
+                self, ctx, st, retry_prompt, authoring=authoring, turn=turn,
             )
             if raw_next is None:
                 return None
             context.record_tier(st)
         st.llm_calls += 1
         st.passes_per_loop[st.loop_tag] = st.passes_per_loop.get(st.loop_tag, 0) + 1
-        candidate, extraction = extract_narration_turn(raw_next)
-        shape = (type(candidate["tool_calls"]).__name__
-                 if candidate is not None and "tool_calls" in candidate else "absent")
-        parsed_next = coerce_turn(candidate)
+        parsed_next, extraction, shape = context.parse_model_turn(st, turn, raw_next, kind)
         if st.loop_tag in ("evidence", "reasoning"):
             names = [(_normalize_tool_name(c["name"]) or "unknown")
                      for c in (parsed_next or {}).get("tool_calls") or []]
@@ -1161,24 +1116,13 @@ class InferenceEngine:
             st.failure_kind = "parse_failed"
             st.failure_detail = "no JSON object in follow-up narration"
             return None
-        st.parsed_current = parsed_next
-        st.turn_log.append(parsed_next)
-        st.controller = context._mark_declared(st.controller, parsed_next)
+        context.adopt_turn(st, parsed_next, turn)
         return parsed_next
 
     def _name_pending(self, st: CycleRuntimeState) -> None:
-        """Name undispatched calls on a loop that ends with work pending."""
-        pending = st.parsed_current.get("tool_calls")
-        if isinstance(pending, list):
-            for call in pending:
-                if isinstance(call, dict):
-                    raw_name = str(call.get("name") or call.get("tool") or "").strip()
-                    if raw_name and raw_name not in st.unexecuted:
-                        st.unexecuted.append(raw_name)
-
-    # ------------------------------------------------------------------
-    # The cycle
-    # ------------------------------------------------------------------
+        """Close undispatched proposals when no subsequent stage owns them."""
+        st.runtime.skip_pending(st.parsed_current, st.loop_tag, st.dispatch_origin,
+                                st.proposal_turn_id, "stage_closed")
 
     async def narrate_cycle(
         self, wake: WakeEnvelope, wake_meta: dict[str, Any],

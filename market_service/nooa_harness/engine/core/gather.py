@@ -20,8 +20,8 @@ import json
 import logging
 from typing import Any
 
+from ..accounting import RuntimeBudgetExceeded
 from ..fsm import GovernanceEventKind
-from ..loop_states import NestedLoop
 from market_service.runtime.contracts import InferenceArtifact  # noqa: F401 (compat type)
 from . import context
 from .. import gates
@@ -53,6 +53,35 @@ async def run_plan_bound_acquisition(
     tool_results = st.tool_results
     capability_log = st.capability_log
     controller = st.controller
+
+    async def acquire(tool: str, args: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        stage = "context/framing"
+        frame = {"tool_calls": [{"name": tool, "args": args}]}
+        _, proposal = st.runtime.batch(frame, stage, "plan")[0]
+        authorization = context.authorize_tool_home(controller, tool, plan_bound=True)
+        if not authorization.allowed:
+            proposal.decide(stage, "denied", "unauthorized_plan_home")
+            raise context.GovernanceDenied(
+                f"plan acquisition for {tool} denied: {authorization.reason}",
+                controller=controller,
+            )
+        if not st.runtime.start_tool(proposal, stage, plan_bound=True):
+            raise RuntimeBudgetExceeded("plan tool invocation budget exhausted")
+        try:
+            result, tool_log = await context.execute_tool(
+                engine.store, tool, args,
+                postgres=engine.postgres, memory=engine.memory, settings=engine.settings,
+                session_id=engine.session_id,
+                venue=engine.venue, segment=getattr(ctx, "task_id", None),
+            )
+        except Exception:
+            proposal.executor_result = "error"
+            raise
+        proposal.executor_result = str(tool_log.get("result") or "unknown")
+        detail = tool_log.get("detail")
+        if isinstance(detail, dict) and detail.get("status") == "refused":
+            proposal.executor_result = "refused"
+        return result, {**tool_log, "proposal_id": proposal.id}
 
     from ..cadence import (
         DEFAULT_FORECAST_MS,
@@ -90,9 +119,6 @@ async def run_plan_bound_acquisition(
     _forecast_args = {"symbol": engine.symbol, "venue": engine.venue,
                       "horizon_ms": _forecast_horizon_ms,
                       "window_minutes": int(_window)}
-    context._must_authorize_work(
-        controller, nested_loop=NestedLoop.CONTEXT,
-    )
     # Digest authority (not agent proof): the plan-bound forecast is
     # computed for the GATE + envelope + artifact digest, but it confers
     # NO chain/position/phase credit and is NEVER placed in accumulated
@@ -101,13 +127,7 @@ async def run_plan_bound_acquisition(
     # failure-substrate fallback (driver, st.digest_revealed). This ends
     # the double-see: digest status travels, digest numbers do not — unless
     # the agent fails, exactly once.
-    forecast_result, forecast_log = await context.execute_tool(
-        engine.store, "calc.forward.forecast",
-        _forecast_args,
-        postgres=engine.postgres, memory=engine.memory, settings=engine.settings,
-        session_id=engine.session_id,
-        venue=getattr(engine, "venue", None), segment=getattr(ctx, "task_id", None),
-    )
+    forecast_result, forecast_log = await acquire("calc.forward.forecast", _forecast_args)
     capability_log.append(forecast_log)
     capability_log.append({
         "capability": "engine.forecast.digest",
@@ -154,16 +174,8 @@ async def run_plan_bound_acquisition(
                           "targets": [t["value"] for t in task_plan.get("targets")],
                           "invalidations": [s["value"] for s in task_plan.get("invalidations")],
                           "window_minutes": int(_window)}
-        context._must_authorize_work(
-            controller, nested_loop=NestedLoop.CONTEXT,
-        )
-        forward_scenario_result, forward_scenario_log = await context.execute_tool(
-            engine.store, "calc.forward.scenario",
-            _scenario_args,
-            postgres=engine.postgres, memory=engine.memory, settings=engine.settings,
-            session_id=engine.session_id,
-            venue=getattr(engine, "venue", None),
-            segment=getattr(ctx, "task_id", None),
+        forward_scenario_result, forward_scenario_log = await acquire(
+            "calc.forward.scenario", _scenario_args,
         )
         capability_log.append(forward_scenario_log)
         controller = controller.record_outcome(
@@ -193,13 +205,7 @@ async def run_plan_bound_acquisition(
                 "window_minutes": int(_window),
             }
             try:
-                scenario_digest, _digest_log = await context.execute_tool(
-                    engine.store, "calc.scenario.evaluate", _digest_args,
-                    postgres=engine.postgres, memory=engine.memory,
-                    settings=engine.settings, session_id=engine.session_id,
-                    venue=getattr(engine, "venue", None),
-                    segment=getattr(ctx, "task_id", None),
-                )
+                scenario_digest, _digest_log = await acquire("calc.scenario.evaluate", _digest_args)
                 # ONE digest row, never the raw tool log: the agent's own
                 # dispatch must remain the only calc.scenario.evaluate entry
                 # in the operator ledger (proof vs digest stays legible).
@@ -207,6 +213,7 @@ async def run_plan_bound_acquisition(
                     "capability": "engine.scenario.digest",
                     "scope": {"symbol": engine.symbol, "venue": engine.venue},
                     "result": (str((_digest_log or {}).get("result") or "ok")),
+                    "proposal_id": (_digest_log or {}).get("proposal_id"),
                     "detail": {
                         "authority": "receipt_digest_not_proof",
                         "target_price": _digest_targets[0],
@@ -217,6 +224,10 @@ async def run_plan_bound_acquisition(
                                  "calc.scenario.evaluate call"),
                     },
                 })
+            except (context.GovernanceDenied, RuntimeBudgetExceeded):
+                # Authorization and budget decisions are governance outcomes,
+                # never optional-digest backend failures.
+                raise
             except Exception as exc:  # never kill the cycle on the digest
                 capability_log.append({
                     "capability": "engine.scenario.digest",

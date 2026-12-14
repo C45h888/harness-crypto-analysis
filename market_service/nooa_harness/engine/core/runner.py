@@ -38,8 +38,8 @@ from market_service.runtime.contracts import CanonicalOutput
 from . import context
 from . import gather, output, reasoning, validation
 from . import wake as wake_mod
+from ..accounting import accounting_scope, cycle_accounting
 from ..ledger import LedgerKind, record_entry
-from ..fsm import GovernanceEvent, GovernanceEventKind
 from ..loop_states import NestedLoop
 from .. import gates
 
@@ -207,66 +207,74 @@ async def narrate_cycle(
     ctx: Any = None
     st: Any = None
     completed: Any = None
-    try:
-        async with cycle_replay_tape():
-            for receipt in OUTER_SEQUENCE:
-                st, ctx, completed = await _STAGE_RUNNERS[receipt.name](
-                    engine, ctx, st, wake, wake_meta, task, scenario,
-                )
-                if completed is not None:
-                    return await _mirror_cycle(engine, ctx, completed)
-            return await _mirror_cycle(engine, ctx, completed)
-    except context.GovernanceDenied as exc:
-        # --- ORCHESTRATION MEMBRANE (governance → runner) ---
-        # A governance denial is an infrastructure/contract failure, not
-        # permission to continue under an invented observation.  Preserve
-        # the denial beside the deterministic state and terminate through
-        # the canonical FSM failure route.  The exception carries the
-        # immutable controller successor so the denial trace survives.
-        if exc.controller is not None:
-            ctx.controller = exc.controller
-        ctx.controller = ctx.controller.advance(
-            context.failure_event("infra_failed")
-        )
-        state = (
-            ctx.gathered.deterministic_state
-            if ctx.gathered is not None
-            else {"task": task, "scenario": scenario}
-        )
-        terminal = ctx.controller.terminal.value if ctx.controller.terminal else "infra_failed"
-        state["terminal"] = terminal
-        state["governance_denial"] = str(exc)
-        artifact = await degraded_artifact(
-            engine, state, ctx.capability_log, f"governance_denied: {exc}",
-            controller=ctx.controller,
-        )
-        return await _mirror_cycle(engine, ctx, (artifact, {
-            "task": task[:200] if task else None,
-            "scenario": scenario,
-            "terminal": terminal,
-            "governance_denial": str(exc),
-        }))
+    with accounting_scope():
+        try:
+            async with cycle_replay_tape():
+                for receipt in OUTER_SEQUENCE:
+                    st, ctx, completed = await _STAGE_RUNNERS[receipt.name](
+                        engine, ctx, st, wake, wake_meta, task, scenario,
+                    )
+                    if completed is not None:
+                        return await _mirror_cycle(engine, ctx, completed)
+                return await _mirror_cycle(engine, ctx, completed)
+        except context.GovernanceDenied as exc:
+            # --- ORCHESTRATION MEMBRANE (governance → runner) ---
+            # A governance denial is an infrastructure/contract failure, not
+            # permission to continue under an invented observation.  Preserve
+            # the denial beside the deterministic state and terminate through
+            # the canonical FSM failure route.  The exception carries the
+            # immutable controller successor so the denial trace survives.
+            controller = exc.controller or getattr(ctx, "controller", None)
+            if controller is not None:
+                controller = controller.advance(context.failure_event("infra_failed"))
+            if ctx is not None:
+                ctx.controller = controller
+            gathered = getattr(ctx, "gathered", None)
+            state = (gathered.deterministic_state if gathered is not None
+                     else {"task": task, "scenario": scenario})
+            terminal = (controller.terminal.value if controller is not None and controller.terminal
+                        else "infra_failed")
+            state["terminal"] = terminal
+            state["governance_denial"] = str(exc)
+            # The wake guard may deny before there is a context. Return the
+            # diagnostic shape without writing under an unadmitted scope.
+            artifact = await degraded_output(
+                engine, state, getattr(ctx, "capability_log", []), f"governance_denied: {exc}",
+                controller=controller, persist=ctx is not None,
+            )
+            return await _mirror_cycle(engine, ctx, (artifact, {
+                "task": task[:200] if task else None,
+                "scenario": scenario,
+                "terminal": terminal,
+                "governance_denial": str(exc),
+            }))
 
 
 async def _mirror_cycle(engine: Any, ctx: Any, completed: Any) -> Any:
-    """Return the cycle result unchanged, after mirroring it to telemetry.
+    """Close the host result, then mirror finished cycles to telemetry.
 
-    The ONE agentic emission seam. Every exit from ``narrate_cycle`` passes
-    through here, so the telemetry mirror sees settled cycles only — the FSM
-    has already adjudicated every transition this cycle will ever make, and
-    the artifact is already durable. Telemetry failure never changes the
-    returned result.
+    Early exits do not reach OUTPUT; they still report an explicit answer
+    outcome. The record is the text authority. Telemetry is best-effort and
+    cannot imply durability or transport acknowledgment.
     """
     if not (isinstance(completed, tuple) and len(completed) == 2):
         return completed
     artifact, cycle_meta = completed
-    try:
-        from ..telemetry import emit_cycle_telemetry
+    answer = artifact.answer_text
+    runtime = cycle_accounting()
+    cycle_meta = {**cycle_meta, "answer": answer,
+                  "runtime": artifact.run_record.get("runtime") or runtime.snapshot()}
+    cycle_meta.setdefault("unexecuted_tool_calls", runtime.unexecuted_names())
+    cycle_meta.setdefault("delivery", output.delivery_receipt(
+        "host_handoff" if answer is not None else "no_answer"))
+    if ctx is not None:  # No telemetry writes for a pre-context refusal.
+        try:
+            from ..telemetry import emit_cycle_telemetry
 
-        await emit_cycle_telemetry(engine, ctx, artifact, cycle_meta)
-    except Exception:  # noqa: BLE001 — telemetry cannot gate the settled cycle
-        log.warning("agentic telemetry mirror failed", exc_info=True)
-    return completed
+            await emit_cycle_telemetry(engine, ctx, artifact, cycle_meta)
+        except Exception:  # noqa: BLE001 — telemetry cannot gate a cycle result
+            log.warning("agentic telemetry mirror failed", exc_info=True)
+    return artifact, cycle_meta
 
 
 async def _place_understanding(engine: Any, ctx: Any, st: Any) -> None:
@@ -300,11 +308,12 @@ async def degraded_output(
     error: str,
     *,
     controller: Any | None = None,
+    persist: bool = True,
 ) -> CanonicalOutput:
     """Narration-failure record: deterministic state preserved, no answer.
 
-    Null discipline: no authored ship means a NULL ``answer_text`` /
-    ``interpretation`` — the durable record of the failure, never filler.
+    No authored output means NULL ``answer_text`` and ``interpretation``,
+    never filler. A refusal before the context was admitted is not persisted.
     """
     from ..projections import build_artifact_state
     deterministic_state = build_artifact_state(deterministic_state, controller)
@@ -326,50 +335,50 @@ async def degraded_output(
         run_record={
             "deterministic_state": dict(deterministic_state),
             "capability_log": list(capability_log),
+            "runtime": cycle_accounting().snapshot(),
             "errors": [{"source": "narration", "error": error}],
         },
         task=str(deterministic_state.get("task") or "")[:200] or None,
         terminal=str(deterministic_state.get("terminal") or "") or None,
         session_id=engine.session_id,
     )
-    await place_output(engine, output)
+    if persist:
+        await place_output(engine, output)
     return output
 
 
 async def place_output(
     engine: Any, output: CanonicalOutput,
 ) -> dict[str, Any]:
-    """PLACE the canonical output: durable insert first, then projection.
+    """Place the record Postgres-first when configured; never gate publication.
 
-    Canonical-output doctrine: the answer lands in Postgres (the deliverable
-    plane); the Redis projection is only the live read surface (nervous
-    system, never the historical authority). Postgres-first so a projection
-    can never show an answer with no durable record. **Never raises** —
-    failures ride the returned receipt and surface as ``run_record_errors``:
-    placement never blocks settlement (the answer is the product).
+    Redis is the live projection, not historical authority or a sink
+    acknowledgment. Redis-only mode still projects but reports no durable
+    write. Failures ride the receipt surfaced as ``run_record_errors``.
     """
     placement: dict[str, Any] = {
-        "postgres": False, "redis": False, "projection_error": None,
+        "postgres": False, "postgres_status": "not_configured",
+        "redis": False, "redis_status": "skipped", "projection_error": None,
     }
     if engine.postgres is None:
         placement["skipped"] = "no durable store configured"
-        placement["postgres"] = True
     else:
         try:
-            placement["postgres"] = bool(
-                await engine.postgres.insert_canonical_output(output)
-            )
+            placement["postgres"] = bool(await engine.postgres.insert_canonical_output(output))
         except Exception as exc:
             log.exception("canonical output insert failed")
             placement["postgres_error"] = f"{type(exc).__name__}: {exc}"
-    if not placement["postgres"]:
-        placement["redis_skipped"] = True
-        return placement
+        placement["postgres_status"] = "written" if placement["postgres"] else "failed"
+        if not placement["postgres"]:
+            placement["redis_skipped"] = True
+            return placement
     try:
-        await engine.store.publish("inference.latest", output, ids={"symbol": output.symbol, "venue": output.venue})
-        placement["redis"] = True
+        await engine.store.publish("inference.latest", output,
+                                   ids={"symbol": output.symbol, "venue": output.venue})
+        placement.update(redis=True, redis_status="written")
     except Exception as exc:
         log.exception("canonical output projection failed")
+        placement["redis_status"] = "failed"
         placement["projection_error"] = f"{type(exc).__name__}: {exc}"
     return placement
 
@@ -381,7 +390,7 @@ def run_record_errors_of(placement: dict[str, Any]) -> list[dict[str, str]]:
     here (cycle meta + the row's errors), never hidden.
     """
     errors: list[dict[str, str]] = []
-    for source_key in ("postgres_error", "projection_error"):
+    for source_key in ("postgres_error", "projection_error", "redis_error"):
         if placement.get(source_key):
             errors.append({"source": "run_record",
                            "error": str(placement[source_key])})
@@ -403,28 +412,35 @@ async def finalize_output(
     The insert establishes the record; this pass closes the metadata gap
     SETTLE itself creates. Never raises; best-effort projection refresh.
     """
-    result: dict[str, Any] = {"postgres": False, "redis": False}
+    result: dict[str, Any] = {
+        "postgres": False, "postgres_status": "not_configured",
+        "redis": False, "redis_status": "skipped",
+    }
     if engine.postgres is None:
-        result["postgres"] = True
         result["skipped"] = "no durable store configured"
     else:
         updater = getattr(engine.postgres, "update_canonical_output", None)
         if updater is None:
-            # Compatibility for injected legacy test doubles; production is
-            # required to implement the update method.
-            result["postgres"] = True
+            # Legacy injected stores can still project the final trace;
+            # their initial durable row has not been refreshed.
+            result["postgres_status"] = "unsupported"
+            result["skipped"] = "durable store does not support canonical record refresh"
         else:
             try:
                 result["postgres"] = bool(await updater(output))
             except Exception as exc:
                 log.exception("canonical output finalization failed")
                 result["postgres_error"] = f"{type(exc).__name__}: {exc}"
-    if not result["postgres"]:
-        return result
+            result["postgres_status"] = "written" if result["postgres"] else "failed"
+            if not result["postgres"]:
+                result["redis_skipped"] = True
+                return result
     try:
-        await engine.store.publish("inference.latest", output, ids={"symbol": output.symbol, "venue": output.venue})
-        result["redis"] = True
+        await engine.store.publish("inference.latest", output,
+                                   ids={"symbol": output.symbol, "venue": output.venue})
+        result.update(redis=True, redis_status="written")
     except Exception as exc:
         log.exception("canonical output projection refresh failed")
+        result["redis_status"] = "failed"
         result["redis_error"] = f"{type(exc).__name__}: {exc}"
     return result

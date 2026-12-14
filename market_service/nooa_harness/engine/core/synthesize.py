@@ -33,7 +33,10 @@ from market_service.runtime.contracts import normalize_confidence
 
 from . import context
 from .. import kb
+from ..accounting import ModelTurn, RuntimeBudgetExceeded
 from ..config import LOOP_PASS_BUDGET, SUMMARY_MIN_CHARS, TURN_TOOL_POLICY, tool_policy_sentence
+from ..json_wire import bounded_prompt_json
+from ..schemas import TurnKind
 from ..controller import CycleController
 from ..gates import directive_evidence
 from ..ledger import record_finding
@@ -216,7 +219,7 @@ def render_frame_block(frame: Any) -> str:
         lines.extend(f"    {row['path']} = {row['value']}" for row in primary)
     if frame.get("comparison"):
         lines.append("  quoted-tape response comparison, not a causal test: "
-                     + json.dumps(frame["comparison"], ensure_ascii=False))
+                     + bounded_prompt_json(frame["comparison"], 2_000))
     return "\n".join(lines) + "\n\n"
 
 
@@ -468,8 +471,8 @@ def compose_collapse_prompt(
         f"{frame_block}"
         f"TASK: {(task or '(autonomous)')[:500]}\n\n"
         f"VECTORS:\n"
-        f"verdict_rows: {json.dumps(verdict_rows, default=str)[:6_000]}\n"
-        f"base_summary: {json.dumps(base_summary or {}, default=str)[:2_000]}\n"
+        f"verdict_rows: {bounded_prompt_json(verdict_rows, 6_000)}\n"
+        f"base_summary: {bounded_prompt_json(base_summary or {}, 2_000)}\n"
         f"chain: {chain_line[:2_000]}\n"
         f"frame: {frame_steer[:3_000]}\n"
         f"gate: {gate_line[:1_000]}\n\n"
@@ -519,36 +522,27 @@ def _note_synthesis_failure(
 
 
 async def _one_call(
-    engine: Any, st: Any, prompt: str,
-) -> str | None:
-    """One tool-free synthesis LLM call with pass accounting (never raises).
-
-    Budget-honest: at most ``LOOP_PASS_BUDGET["output"]`` synthesis passes
-    per cycle (collapse + derive + the one correction turn + the canonical
-    answer verbalization) — beyond that the caller degrades/flags without
-    spending another turn.
-    """
+    engine: Any, st: Any, prompt: str, kind: TurnKind,
+) -> tuple[dict[str, Any] | None, ModelTurn | None]:
+    """Consume one output slot and project only this turn's allowed fields."""
+    if st.passes_per_loop.get("output", 0) >= LOOP_PASS_BUDGET["output"]:
+        st.runtime.blocked["output_turn"] += 1
+        return None, None
     try:
-        if st.passes_per_loop.get("output", 0) >= LOOP_PASS_BUDGET["output"]:
-            log.warning("output pass budget spent; no further synthesis call")
-            return None
-    except Exception:
-        pass
+        turn = st.runtime.start_turn("output", kind.value, finalization=True)
+    except RuntimeBudgetExceeded as exc:
+        log.warning("synthesis turn not admitted: %s", exc)
+        return None, None
+    st.passes_per_loop["output"] = st.passes_per_loop.get("output", 0) + 1
     try:
-        raw = await engine._call_llm(prompt, authoring=True)
+        raw = await context.call_model_turn(engine, st, turn, prompt, authoring=True)
         context.record_tier(st)
     except Exception as exc:
         log.warning("synthesis call failed: %s", exc)
-        return None
-    try:
-        st.llm_calls += 1
-    except Exception:
-        pass
-    try:
-        st.passes_per_loop["output"] = st.passes_per_loop.get("output", 0) + 1
-    except Exception:
-        pass
-    return raw
+        return None, turn
+    st.llm_calls += 1
+    parsed, _, _ = context.parse_model_turn(st, turn, raw, kind)
+    return parsed, turn
 
 
 async def synthesize_final(
@@ -568,7 +562,6 @@ async def synthesize_final(
     ANSWER. Only COLLAPSE may dispatch an explicit ``memory.recall``;
     absent a prior read, the host can request one scoped default recall.
     """
-    from ..schemas import coerce_turn, extract_narration_turn
     from .chain import build_hypothesis_frame as _bhf, hypothesis_steer as _hs
 
     material = dict(synthesis_material or {})
@@ -586,62 +579,52 @@ async def synthesize_final(
     gate_line = f"status={gate.get('status')} reasons={list(gate.get('reasons') or [])}"
 
     # — COLLAPSE (relaxed strict: frame-validated, memory window open) —
-    collapse_raw = await _one_call(
+    parsed, collapse_turn = await _one_call(
         engine, st,
         compose_collapse_prompt(
             task=ctx.task, verdict_rows=verdict_rows,
             base_summary=base_summary if isinstance(base_summary, dict) else {},
             chain_line=chain_line, frame_steer=frame_steer, gate_line=gate_line,
             frame_block=render_frame_block(frame),
-        ),
+        ), TurnKind.COLLAPSE,
     )
     collapse: dict[str, Any] | None = None
-    recall_calls: list[dict[str, Any]] = []
-    if collapse_raw is not None:
-        parsed = None
-        try:
-            parsed = coerce_turn(extract_narration_turn(collapse_raw, fields={"readings", "tool_calls"})[0])
-        except Exception:
-            parsed = None
-        if parsed is not None:
-            # Dispatch only policy-approved names through the normal governed
-            # seam. Tool proposals are not part of the collapsed fact vector.
-            calls = parsed.pop("tool_calls", None) or []
-            allowed = TURN_TOOL_POLICY["collapse"]
-            recall_calls = [call for call in calls if call["name"] in allowed]
-            if len(recall_calls) != len(calls):
-                log.warning("synthesis collapse: dropped %d disallowed tool_calls",
-                            len(calls) - len(recall_calls))
-            ok, reasons = validate_collapse(parsed, frame)
-            if ok:
-                collapse = parsed
-            else:
-                _note_synthesis_failure(
-                    st, engine, stage="collapse",
-                    reason="; ".join(reasons)[:500],
-                )
+    recall_calls = parsed.pop("tool_calls", []) if parsed is not None else []
+    if parsed is not None:
+        ok, reasons = validate_collapse(parsed, frame)
+        if ok:
+            collapse = parsed
         else:
-            _note_synthesis_failure(st, engine, stage="collapse",
-                                    reason="unparseable collapse turn")
+            _note_synthesis_failure(st, engine, stage="collapse", reason="; ".join(reasons)[:500])
     else:
-        _note_synthesis_failure(st, engine, stage="collapse",
-                                reason="collapse call transport failure")
+        _note_synthesis_failure(st, engine, stage="collapse", reason=(
+            "unparseable collapse turn" if collapse_turn and collapse_turn.status == "rejected"
+            else "collapse call transport failure"
+        ))
 
-    # A recall is a scoped context lookup, not model authorship. Prefer an
-    # explicit request or earlier successful read; otherwise do one bounded
-    # composition-home recall so existing notes do not depend on model whim.
-    if not recall_calls and not memory_context_block(st.controller):
-        recall_calls = [{"name": "memory.recall", "args": {"limit": 4}}]
-    if recall_calls:
-        prev_current = st.parsed_current
-        try:
-            st.parsed_current = {"phase": "P6", "tool_calls": recall_calls[:1]}
+    # Only the first allowed model recall may run. Disallowed and surplus
+    # outputs receive explicit dispositions and never enter the executor.
+    allowed = TURN_TOOL_POLICY["collapse"]
+    with context.temporary_tools(st, recall_calls, origin="model",
+                                 turn_id=collapse_turn.id if collapse_turn else None) as frame_calls:
+        selected = False
+        for call, proposal in st.runtime.batch(frame_calls, "output", "model", st.proposal_turn_id):
+            if call["name"] not in allowed:
+                proposal.decide("output", "denied", "collapse_recall_only")
+            elif selected:
+                proposal.decide("output", "skipped", "collapse_recall_limit")
+            else:
+                selected = True
+        if selected:
             st.dispatched_in_pass = 0
             await engine._dispatch_turn(ctx, st)
-        except Exception:
-            log.exception("collapse recall dispatch failed")
-        finally:
-            st.parsed_current = prev_current
+    if not selected and not memory_context_block(st.controller):
+        # No explicit eligible read or prior successful recall: one bounded
+        # historical lookup in the active task segment, never evidence.
+        with context.temporary_tools(st, [{"name": "memory.recall", "args": {"limit": 4}}],
+                                     origin="engine_recall"):
+            st.dispatched_in_pass = 0
+            await engine._dispatch_turn(ctx, st)
 
     memory_block = memory_context_block(st.controller)
 
@@ -651,7 +634,7 @@ async def synthesize_final(
         collapse_block = (
             "COLLAPSED VECTORS (the synthesis you performed — derive FROM this "
             "plus the full material below; reword, never re-decide):\n"
-            f"{json.dumps(collapse, default=str)[:8_000]}\n\n"
+            f"{bounded_prompt_json(collapse, 8_000)}\n\n"
         )
         gaps = collapse_coverage_gaps(collapse, frame)
         if gaps:
@@ -668,21 +651,13 @@ async def synthesize_final(
         frame_block=render_frame_block(frame),
         memory_block=memory_block,
     )
-    derive_raw = await _one_call(engine, st, derive_prompt)
-    if derive_raw is None:
-        _note_synthesis_failure(st, engine, stage="derive",
-                                reason="derive call transport failure")
+    derived, derive_turn = await _one_call(engine, st, derive_prompt, TurnKind.DERIVE)
+    if derived is None:
+        _note_synthesis_failure(st, engine, stage="derive", reason=(
+            "unparseable derive turn" if derive_turn and derive_turn.status == "rejected"
+            else "derive call transport failure"
+        ))
         return None, memory_block
-    try:
-        derived = coerce_turn(extract_narration_turn(derive_raw)[0])
-    except Exception:
-        derived = None
-    if not isinstance(derived, dict):
-        _note_synthesis_failure(st, engine, stage="derive",
-                                reason="unparseable derive turn")
-        return None, memory_block
-    if derived.pop("tool_calls", None):
-        log.warning("synthesis derive: tool_calls dropped (non-agentic)")
     return derived, memory_block
 
 

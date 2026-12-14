@@ -458,7 +458,9 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(artifact.interpretation["hypothesis_probabilities"]["chosen"], "H0")
         self.assertEqual(artifact.interpretation["evidence"], [])
         self.assertFalse(meta["final_validation"]["passed"])
-        self.assertTrue(meta["delivery"]["delivered"])
+        self.assertEqual(meta["delivery"]["status"], "host_handoff")
+        self.assertTrue(meta["delivery"]["available"])
+        self.assertFalse(meta["delivery"]["delivered"])
         self.assertEqual(len(postgres.inserted), 1)
 
     async def test_no_authored_answer_is_not_counted_as_delivered(self):
@@ -470,9 +472,12 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
             _wake(), {"decision": "fire"}, task="synthesis degrade")
         self.assertEqual(meta["terminal"], "settled")  # existing degrade policy
         self.assertIsNone(artifact.answer)
+        self.assertIsNone(artifact.answer_text)
         self.assertIsNone(meta["answer"])
-        self.assertFalse(meta["delivery"]["delivered"])
-        self.assertEqual(meta["delivery"]["status"], "no_answer")
+        self.assertEqual(meta["delivery"], {
+            "status": "no_answer", "available": False, "host_handoff": False,
+            "sink_acknowledged": False, "delivered": False, "error": None,
+        })
         self.assertFalse(meta["final_validation"]["delivered"])
 
     async def test_derive_cannot_silently_change_frozen_probability(self):
@@ -521,12 +526,14 @@ class AnswerVerbalizationWalkTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("synthesis_note", artifact.run_record["deterministic_state"])
 
     async def test_judged_fields_persist_through_interpretation(self):
-        staged = json.loads(_staged_narration("P6", final=True))
-        staged["forward_scenario"] = {"note": "judged forward read"}
-        staged["hypothesis_evidence"] = {"note": "judged support"}
+        walk = _walk_tail()
+        judged = json.loads(walk[-1])
+        judged["forward_scenario"] = {"note": "judged forward read"}
+        judged["hypothesis_evidence"] = {"note": "judged support"}
+        walk[-1] = json.dumps(judged)
         engine, _s, _p, _m = _engine(llm_responses=[
-            *_evidence_prefix(), *_walk_tail(),
-            _collapse_turn(), json.dumps(staged),
+            *_evidence_prefix(), *walk,
+            _collapse_turn(), _staged_narration("P6", final=True),
             # answer turn unscripted → foundation render ships
         ])
         artifact, meta = await engine.narrate_cycle(

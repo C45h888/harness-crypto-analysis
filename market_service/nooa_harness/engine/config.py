@@ -109,6 +109,17 @@ VALIDATION_RETRY_PASSES = 2
 # cycle's unexecuted list rather than silently dropped.
 MAX_DISPATCHES_PER_PASS = AGENTIC_PER_ROUND_CALL_CAP
 
+# Logical turns consume a slot even if their response never validates; retries
+# within that turn consume attempt slots instead. Hold back two last-chance
+# validation turns and the four output turns from ordinary stage work.
+FORCED_FINAL_TURN_LIMIT = 2
+FINALIZATION_TURN_RESERVE = FORCED_FINAL_TURN_LIMIT + LOOP_PASS_BUDGET["output"]
+MAX_PROVIDER_ATTEMPTS = 2 * AGENTIC_MAX_LLM_TURNS
+FINALIZATION_ATTEMPT_RESERVE = 2 * FINALIZATION_TURN_RESERVE
+MAX_TOOL_INVOCATIONS = AGENTIC_MAX_TOOL_ROUNDS * MAX_DISPATCHES_PER_PASS
+PLAN_TOOL_INVOCATION_LIMIT = 2  # forecast plus at most one scenario digest
+MAX_PROPOSALS_PER_TURN = 32    # bound diagnostic receipts, not just execution
+
 # SINGLE OWNER for per-turn tool policy in the OUTPUT sequence.
 # synthesize.py ENFORCES this table (collapse dispatches memory.recall only;
 # derive drops tool_calls); kb.py prompt strings QUOTE it via

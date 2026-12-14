@@ -32,6 +32,7 @@ import json
 from typing import Any
 
 from ..evidence import FIXED_TEST_H0, FIXED_TEST_H1, requests_flow_comparison
+from ..json_wire import bounded_prompt_json
 from ..predicates import resolve_basis_path
 from ..predicates import unwrap_tool_data as _unwrap_data
 
@@ -200,10 +201,7 @@ def chain_steer(completion: dict[str, Any]) -> str:
 
 def json_dumps_short(value: Any, cap: int = 2_000) -> str:
     """Bounded JSON rendering for chain payloads in prompts (never raises)."""
-    try:
-        return json.dumps(value, default=str)[:cap]
-    except Exception:
-        return str(value)[:cap]
+    return bounded_prompt_json(value, cap)
 
 
 # ---------------------------------------------------------------------------

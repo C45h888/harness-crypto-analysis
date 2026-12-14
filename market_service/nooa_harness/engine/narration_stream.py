@@ -23,6 +23,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
+from .accounting import StreamingUnavailable
+
 try:  # pragma: no cover — exercised via the patched fake in tests
     import litellm
 except ImportError:  # pragma: no cover — narration falls back to buffered acall
@@ -100,7 +102,7 @@ async def stream_deltas(
     errors to the supervision loop.
     """
     if litellm is None:
-        raise RuntimeError("litellm is not installed; cannot stream narration")
+        raise StreamingUnavailable("litellm is not installed; cannot stream narration")
     config = dict(getattr(llm, "config", None) or {})
     config.pop("timeout", None)
     model = getattr(llm, "model")
@@ -116,6 +118,7 @@ async def stream_deltas(
         "max_tokens": int(max_tokens),
         "stream": True,
         **config,
+        "num_retries": 0,
     }
     if timeout is not None:
         params["timeout"] = float(timeout)

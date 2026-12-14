@@ -120,8 +120,10 @@ async def run_inference_once(
     (CLI ``--target/--horizon``): the 'can price hit X?' level evaluated
     via ``calc.scenario.evaluate``; persists on
     ``deterministic_state["scenario"]``.
-    Neither envelope nor force → ``{"status": "no_wake"}`` — nothing
-    computed, nothing persisted, never a fabricated cycle.
+    Neither envelope nor force → ``status: no_wake`` — no artifact or cycle.
+    For a real cycle, ``answer`` carries the record's frozen text and
+    ``cycle.delivery`` distinguishes host handoff from a configured sink's
+    acknowledgment. Returning a result does not acknowledge CLI transport.
 
     Identity is resolved ONCE from the live set (Redis control key > env)
     and an uncaptured symbol is REFUSED here — before the engine, the LLM
@@ -217,9 +219,9 @@ async def run_inference_once(
             "task": task[:200] if task else None,
             "scenario": scenario,
             "run_id": artifact.run_id,
-            # C2 (plan §4): the cycle's deliverable — the authored answer,
-            # rendered by the one composer from the run record that ships.
-            "answer": cycle_meta.get("answer"),
+            # The host receives the record's exact frozen text; it is not
+            # a transport sink and this return cannot acknowledge stdout.
+            "answer": artifact.answer_text,
             "record": artifact.to_dict(),
             "cycle": cycle_meta,
         }

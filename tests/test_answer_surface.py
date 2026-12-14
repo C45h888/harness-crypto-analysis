@@ -1,17 +1,4 @@
-"""C2 answer surface — cycle-close emission + the ``answer`` re-render.
-
-Pins ``docs/CLI_ANSWER_SURFACE_PLAN.md`` §4:
-
-  - the cycle closes with THE ANSWER rendered by the one composer from the
-    run record that ships (``cycle_meta["answer"]``);
-  - ``nooa market inference run`` prints the answer block at close (the
-    operator sees it when the run settles);
-  - ``nooa market inference answer <symbol>`` re-renders a past cycle's
-    answer from its run record — EXACT parity with the close render, by
-    construction (same composer, same record read);
-  - degraded cycles (no authored ship) render no answer — the renderer
-    never authors one.
-"""
+"""CLI publication surfaces: host handoff and exact frozen answer read-back."""
 
 from __future__ import annotations
 
@@ -20,23 +7,29 @@ import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 from click.testing import CliRunner
 
-from market_service.commands.nooa_cli_ext import command as market_group
+from market_service.commands import nooa_cli_ext
+from market_service.nooa_harness import inference_runner
 from market_service.nooa_harness.engine.core.answer import answer_from_record
 from tests.test_engine import _collapse_turn, _engine, _staged_narration, _wake
 from tests.test_output_authoring import _THIN_DERIVE, _walk_tail
 from tests.test_track_characterization import _evidence_prefix
 
+market_group = nooa_cli_ext.command
+
+
+def _authored_engine(derive_turn: str):
+    return _engine(llm_responses=[
+        *_evidence_prefix(), *_walk_tail(), _collapse_turn(), derive_turn,
+    ])
+
 
 async def _authored_walk(derive_turn: str):
-    """One full cycle that SHIPS an authored output (collapse + derive)."""
-    engine, _s, _p, _m = _engine(llm_responses=[
-        *_evidence_prefix(), *_walk_tail(),
-        _collapse_turn(),          # valid collapse
-        derive_turn,               # the authored output
-    ])
+    """One full cycle that authors an output (collapse + derive)."""
+    engine, _s, _p, _m = _authored_engine(derive_turn)
     return await engine.narrate_cycle(
         _wake(), {"decision": "fire"}, task="answer surface walk")
 
@@ -74,12 +67,37 @@ class CycleCloseEmissionTests(unittest.TestCase):
         self.assertIn("terminal: flagged", answer)
         self.assertEqual(answer, answer_from_record(run["artifact"]))
 
-    def test_degraded_cycle_renders_no_answer(self):
+    def test_early_failures_return_explicit_no_answer(self):
         from tests.test_cycle_characterization import capture
 
-        run = asyncio.run(capture("transport"))
-        self.assertIsNone(run["meta"].get("answer"))
-        self.assertIsNone(answer_from_record(run["artifact"]))
+        for case in ("transport", "parse", "gate", "budget"):
+            with self.subTest(case=case):
+                run = asyncio.run(capture(case))
+                self.assertNotEqual(run["meta"]["terminal"], "settled")
+                self.assertIsNone(run["meta"]["answer"])
+                self.assertEqual(run["meta"]["delivery"], {
+                    "status": "no_answer", "available": False, "host_handoff": False,
+                    "sink_acknowledged": False, "delivered": False, "error": None,
+                })
+                self.assertIsNone(run["artifact"]["answer_text"])
+                self.assertIsNone(answer_from_record(run["artifact"]))
+
+    def test_ledger_and_digest_shorthands_never_become_frozen_citations(self):
+        draft = json.loads(_staged_narration("P6", final=True))
+        draft["evidence"] = [
+            {"path": path, "value": value, "interpretation": "Check this reading."}
+            for path, value in (
+                ("calc.depth.average → mean_ad", "15"),
+                ("deterministic_state.scope.symbol", "WRONG"),
+                ("ledger.observation.verdict-chosen", "not a scalar citation"),
+                ("digest.acquisition.forecast_result", "not a scalar citation"),
+            )
+        ]
+        output, _ = asyncio.run(_authored_walk(json.dumps(draft)))
+        citations = {row["path"]: str(row["value"]) for row in output.answer["answer"]["evidence"]}
+        self.assertEqual(citations, {
+            "calc.depth.average → mean_ad": "15", "deterministic_state.scope.symbol": "BTCUSDT",
+        })
 
 
 class CliCloseSurfaceTests(unittest.TestCase):
@@ -140,19 +158,35 @@ class AnswerSubcommandTests(unittest.TestCase):
                    new=_load):
             return CliRunner().invoke(market_group, args)
 
-    def test_re_render_parity_with_cycle_close(self):
-        close_answer = answer_from_record(self._record)
-        self.assertIsNotNone(close_answer)
-        result = self._invoke(["inference", "answer", "BTCUSDT"], self._record)
+    def test_answer_uses_verbatim_frozen_bytes_not_re_rendered_text(self):
+        frozen = "\x1b[31mΔP\x1b[0m: inconclusive  \n\n"
+        record = {**self._record, "answer_text": frozen}
+        self.assertNotEqual(frozen, answer_from_record(record))
+        result = self._invoke(["inference", "answer", "BTCUSDT"], record)
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.output.rstrip("\n"), close_answer)
+        self.assertEqual(result.stdout_bytes, (frozen + "\n").encode())
 
-    def test_redis_fallback_record_renders_identically(self):
+    def test_redis_fallback_record_reads_the_same_frozen_text(self):
         result = self._invoke(["inference", "answer", "BTCUSDT"], self._record,
                               source="redis")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.output.rstrip("\n"),
-                         answer_from_record(self._record))
+        self.assertEqual(result.stdout, self._record["answer_text"] + "\n")
+
+    def test_legacy_unversioned_record_without_a_frozen_field_can_render(self):
+        record = dict(self._record)
+        record.pop("answer_text")
+        record.pop("schema_version")
+        result = self._invoke(["inference", "answer", "BTCUSDT"], record)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stdout, answer_from_record(record) + "\n")
+
+    def test_canonical_null_after_render_failure_does_not_reconstruct_an_answer(self):
+        record = {**self._record, "answer_text": None, "terminal": "delivery_failed"}
+        self.assertIsNotNone(answer_from_record(record))  # Draft still exists for audit.
+        result = self._invoke(["inference", "answer", "BTCUSDT"], record)
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("none was frozen", result.stderr)
 
     def test_exact_run_record_selection(self):
         seen = {}
@@ -251,11 +285,69 @@ class AnswerSubcommandTests(unittest.TestCase):
 
 
 class RunRecordRoundTripTests(unittest.TestCase):
-    def test_stores_round_trip_the_answer_exactly(self):
-        """The record the close render used == the record the stores hold."""
-        run = _authored_run()
-        persisted = json.loads(json.dumps(run["artifact"], default=str))
-        self.assertEqual(run["meta"]["answer"], answer_from_record(persisted))
+    def test_json_host_handoff_matches_exact_postgres_and_redis_readback(self):
+        engine, store, postgres, _m = _authored_engine(_staged_narration("P6", final=True))
+        settings = SimpleNamespace(symbols=("BTCUSDT",), venue="spot", database_url="pg",
+                                   redis_url="redis", redis_key_prefix="test", redis_stream_maxlen=20)
+        stored_pg, stored_redis = {}, {}
+
+        async def write_pg(output):
+            stored_pg[output.run_id] = output.to_json()
+            return True
+
+        async def write_redis(output):
+            stored_redis["latest"] = output.to_json()
+            return "projection-id"
+
+        async def read_pg(symbol, run_id, *, venue):
+            row = json.loads(stored_pg[run_id])
+            row["run_id"] = UUID(row["run_id"])  # asyncpg returns a UUID, not text.
+            return row
+
+        async def read_redis(namespace, ids):
+            self.assertEqual((namespace, ids), ("inference.latest", {"symbol": "BTCUSDT", "venue": "spot"}))
+            return json.loads(stored_redis["latest"])
+
+        engine.acquire_manual_wake = AsyncMock(return_value=(_wake(), {"decision": "fire"}))
+        engine.close = AsyncMock()
+        postgres.insert_canonical_output = postgres.update_canonical_output = write_pg
+        store.publish_canonical_output = write_redis
+        probe = SimpleNamespace(read=AsyncMock(return_value=["BTCUSDT"]), close=AsyncMock())
+        pg_reader = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(),
+                                    read_canonical_output=AsyncMock(side_effect=read_pg))
+        redis_reader = SimpleNamespace(read=AsyncMock(side_effect=read_redis), close=AsyncMock())
+        cli = CliRunner()
+        with (
+            patch.object(inference_runner.Settings, "from_env", return_value=settings),
+            patch.object(inference_runner, "RedisRuntimeStore", return_value=probe),
+            patch.object(inference_runner, "_build_engine", new=AsyncMock(return_value=engine)),
+            patch.object(nooa_cli_ext, "PostgresRuntimeStore", return_value=pg_reader),
+            patch.object(nooa_cli_ext, "RedisRuntimeStore", return_value=redis_reader),
+        ):
+            run = cli.invoke(market_group, [
+                "inference", "run", "BTCUSDT", "--venue", "spot", "--json",
+            ])
+            self.assertEqual(run.exit_code, 0, run.output)
+            result = json.loads(run.stdout)
+            run_id = result["run_id"]
+            args = ["BTCUSDT", "--venue", "spot", "--run-id", run_id]
+            answer = cli.invoke(market_group, ["inference", "answer", *args])
+            pg = cli.invoke(market_group, ["inference", "read", *args])
+            redis = cli.invoke(market_group, ["inference", "read", *args, "--redis-only"])
+
+        for readback in (answer, pg, redis):
+            self.assertEqual(readback.exit_code, 0, readback.output)
+        self.assertEqual(result["cycle"]["terminal"], "settled")
+        self.assertEqual(result["cycle"]["delivery"]["status"], "host_handoff")
+        self.assertFalse(result["cycle"]["delivery"]["delivered"])
+        frozen = result["record"]["answer_text"]
+        self.assertEqual(result["answer"], frozen)
+        self.assertEqual(result["cycle"]["answer"], frozen)
+        self.assertEqual(answer.stdout_bytes, (frozen + "\n").encode())
+        self.assertEqual(json.loads(pg.stdout), {"source": "postgres", "record": result["record"]})
+        self.assertEqual(json.loads(redis.stdout), {"source": "redis", "record": result["record"]})
+        self.assertIn("final_trace", result["cycle"]["persistence"])
+        self.assertNotIn("final_trace", result["record"]["run_record"]["deterministic_state"]["persistence"])
 
 
 if __name__ == "__main__":

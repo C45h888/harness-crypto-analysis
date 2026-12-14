@@ -169,6 +169,8 @@ class GatherWiringTests(unittest.TestCase):
             ctx = core.wake.run_wake(engine, _wake(), {"decision": "fire"}, task, None)
             st, _ = await core.wake.run_comprehension(engine, ctx)
             await core.gather.run_plan_bound_acquisition(engine, ctx, st)
+        self._runtime = st.runtime.snapshot()
+        self._capability_log = list(st.capability_log)
         return dispatched
 
     def test_native_target_task_pre_acquires_scenario_at_directive_horizon(self):
@@ -187,6 +189,21 @@ class GatherWiringTests(unittest.TestCase):
                                   if n == "calc.forward.forecast"))
         self.assertEqual(forecast_args["horizon_ms"], 5_000)
         self.assertFalse(any(n == "calc.forward.scenario" for n, _ in dispatched))
+
+    def test_plan_acquisition_records_a_proposal_and_charges_the_plan_pool(self):
+        asyncio.run(self._gather("explain the evidence"))
+        self.assertEqual(self._runtime["counts"]["tool_invocations"], {"plan": 1})
+        self.assertEqual(self._runtime["counts"]["tool_proposals"], 1)
+        proposal = self._runtime["tool_proposals"][0]
+        self.assertEqual(proposal["name"], "calc.forward.forecast")
+        self.assertEqual(proposal["origin"], "plan")
+        self.assertEqual(proposal["proposed_in"], "context/framing")
+        self.assertEqual(proposal["status"], "dispatched")
+        self.assertEqual(proposal["executor_result"], "ok")
+        forecast_log = next(
+            row for row in self._capability_log
+            if row.get("capability") == "calc.forward.forecast")
+        self.assertEqual(forecast_log["proposal_id"], proposal["id"])
 
 
 class DirectiveVerdictReadTests(unittest.TestCase):

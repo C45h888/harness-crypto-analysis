@@ -1,21 +1,20 @@
-"""Pydantic schemas for narration turns + the parse-failure exception.
+"""Wire contracts for one model turn, independent of model transport.
 
-Semantic authority: STRUCTURE-of-the-narration-contract. This module owns
-the wire-format of one LLM turn (the shape every other module reads and
-writes). It knows how to extract one from raw text (``extract_json_object``) and
-normalize it (``coerce_turn``), and how the contract reads — but never
-how to call the model (that lives in ``llm.py``).
-
-The optional pydantic import is preserved: when the SDK is absent the
-narrator falls back to raw JSON, and the schema names become ``None`` so
-callers can branch on availability without try/except at every call site.
+Runtime turns use bounded JSON extraction followed by a turn-specific field
+projection. Domain values stay proposals: controllers, grounding checks and
+persistence validators still own tool authorization, fact and shape repair.
+The optional Pydantic narration model is retained for legacy opt-in consumers.
 """
 
 from __future__ import annotations
 
-import json
 import logging
-from typing import Any
+from collections.abc import Set
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Literal
+
+from .json_wire import select_json_object
 
 log = logging.getLogger(__name__)
 
@@ -70,122 +69,113 @@ class NarrationParseError(ValueError):
 
 
 __all__ = [
-    "coerce_turn",
-    "extract_json_object",
+    "NarrationParseError",
     "NarrationToolCall",
     "NarrationTurn",
-    "NarrationParseError",
+    "TurnKind",
+    "coerce_turn",
+    "extract_json_candidate",
+    "extract_json_object",
+    "extract_narration_turn",
+    "extract_turn_candidate",
+    "parse_turn",
+    "project_turn",
 ]
 
 
-# ---------------------------------------------------------------------------
-# Wire-format unpacking — raw LLM text into the contract above.
-# Moved from engine/narration.py (Pass-C redistribution); narration.py
-# re-exports these names until its deletion pass.
-# ---------------------------------------------------------------------------
+class TurnKind(StrEnum):
+    """The caller selects the turn contract; the model cannot select its own."""
+
+    ASSESSMENT = "assessment"
+    EVIDENCE = "evidence"
+    REASONING = "reasoning"
+    REPAIR = "repair"
+    AUTHORING = "authoring"
+    FORCED_FINAL = "forced_final"
+    COLLAPSE = "collapse"
+    DERIVE = "derive"
+    CORRECTION = "correction"
+    ANSWER = "answer"
+
+
+@dataclass(frozen=True)
+class _TurnContract:
+    # Recognize a turn by its own content, not just shared decoration like
+    # `phase` in an ANSWER or `confidence` in an ASSESSMENT.
+    anchors: frozenset[str]
+    fields: frozenset[str]
+    tools: Literal["normalize", "empty", "drop"] = "drop"
+
+
+_ASSESSMENT_FIELDS = frozenset({
+    "intent_assessment", "proposed_horizon", "proposed_targets",
+    "proposed_invalidations", "hypothesis_seed", "confidence",
+})
+_COMPOSITION_FIELDS = frozenset({
+    "summary", "evidence", "confidence", "limitations", "model_separation",
+    "hypothesis", "hypothesis_probabilities", "scenario",
+})
+_COMPOSITION_ANCHORS = _COMPOSITION_FIELDS - {"confidence", "limitations", "model_separation"}
+_VALIDATION_READINGS = frozenset({"forward_scenario", "hypothesis_evidence"})
+_FINAL_FIELDS = _COMPOSITION_FIELDS | _VALIDATION_READINGS | {"phase"}
+_ACTION_FIELDS = _FINAL_FIELDS | {"tool_calls", "scenario_intent"}
+_ACTION_ANCHORS = _COMPOSITION_ANCHORS | _VALIDATION_READINGS | {"phase", "tool_calls", "scenario_intent"}
+_COLLAPSE_FIELDS = frozenset({"readings", "not_applicable", "contradictions", "direction", "tool_calls"})
+_ANSWER_FIELDS = frozenset({
+    "summary_claims", "limitation_claims",
+    # Legacy prose still goes through the same closed claim catalog/grounding.
+    "summary", "limitations", "model_separation", "scenario_rationale",
+})
+
+_TURN_CONTRACTS = {
+    TurnKind.ASSESSMENT: _TurnContract(_ASSESSMENT_FIELDS - {"confidence"}, _ASSESSMENT_FIELDS),
+    # Slim/standard prompts ask for less, but early partial interpretations
+    # may historically have included final fields. The merged gate reads them.
+    TurnKind.EVIDENCE: _TurnContract(_ACTION_ANCHORS, _ACTION_FIELDS, "normalize"),
+    TurnKind.REASONING: _TurnContract(_ACTION_ANCHORS, _ACTION_FIELDS, "normalize"),
+    TurnKind.REPAIR: _TurnContract(_ACTION_ANCHORS, _ACTION_FIELDS, "normalize"),
+    # A work-pool turn may author the candidate the validation gate judges.
+    # It has the final fields, but it is not a reserved forced-final turn.
+    TurnKind.AUTHORING: _TurnContract(
+        _COMPOSITION_ANCHORS | _VALIDATION_READINGS, _FINAL_FIELDS, "empty"),
+    TurnKind.FORCED_FINAL: _TurnContract(_COMPOSITION_ANCHORS | _VALIDATION_READINGS, _FINAL_FIELDS, "empty"),
+    # A recall-only turn is meaningful even if there is no valid collapse.
+    # Tool names are still disposed by the runtime's separate recall policy.
+    TurnKind.COLLAPSE: _TurnContract(frozenset({"readings", "tool_calls"}), _COLLAPSE_FIELDS, "normalize"),
+    TurnKind.DERIVE: _TurnContract(_COMPOSITION_ANCHORS, _COMPOSITION_FIELDS),
+    TurnKind.CORRECTION: _TurnContract(_COMPOSITION_ANCHORS, _COMPOSITION_FIELDS),
+    TurnKind.ANSWER: _TurnContract(_ANSWER_FIELDS, _ANSWER_FIELDS),
+}
+
+
+def extract_json_candidate(
+    raw: str, *, fields: Set[str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Read one bounded, unambiguous object, optionally looking for matching keys."""
+    return select_json_object(raw, fields=fields)
+
+
+def extract_turn_candidate(raw: str, kind: TurnKind | str) -> tuple[dict[str, Any] | None, str]:
+    """Select a kind-specific candidate; its unprojected shape is for telemetry."""
+    return extract_json_candidate(raw, fields=_TURN_CONTRACTS[TurnKind(kind)].anchors)
+
+
+def parse_turn(raw: str, kind: TurnKind | str) -> tuple[dict[str, Any] | None, str]:
+    """Read one unambiguous turn and expose only the fields its kind permits."""
+    candidate, source = extract_turn_candidate(raw, kind)
+    return project_turn(candidate, kind), source
 
 
 def extract_json_object(raw: str) -> dict[str, Any] | None:
-    """Extract the first JSON object from LLM text (fenced or embedded)."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        pass
-    # fenced block first
-    if "```" in raw:
-        for chunk in raw.split("```"):
-            candidate = chunk.strip()
-            if candidate.startswith("json"):
-                candidate = candidate[4:].strip()
-            if candidate.startswith("{"):
-                try:
-                    parsed = json.loads(candidate)
-                    if isinstance(parsed, dict):
-                        return parsed
-                except json.JSONDecodeError:
-                    continue
-    # first brace-balanced object
-    start = raw.find("{")
-    while start != -1:
-        depth = 0
-        for idx in range(start, len(raw)):
-            if raw[idx] == "{":
-                depth += 1
-            elif raw[idx] == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        parsed = json.loads(raw[start:idx + 1])
-                        if isinstance(parsed, dict):
-                            return parsed
-                    except json.JSONDecodeError:
-                        break
-                    break
-        start = raw.find("{", start + 1)
-    return None
+    """Legacy loose reader: prefer a fenced object, otherwise the first object."""
+    return select_json_object(raw, prefer_fenced=True, first=True)[0]
 
 
 def extract_narration_turn(
-    raw: str, *, fields: set[str] | None = None,
+    raw: str, *, fields: Set[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Prefer a single turn-shaped object, not the first dict in prose.
-
-    Decode whole objects with JSON's string/escape handling. Never descend
-    into a successfully decoded object or array to promote nested examples.
-    Multiple usable objects are ambiguous: do not execute any of them.
-    """
-    if not isinstance(raw, str) or not raw.strip():
-        return None, "empty"
-    turn_fields = fields or {"phase", "tool_calls", "summary", "evidence", "hypothesis",
-                             "scenario_intent", "scenario", "hypothesis_probabilities"}
-    decoder = json.JSONDecoder()
-    try:
-        obj = decoder.decode(raw.strip())
-    except (ValueError, RecursionError):
-        pass
-    else:
-        if isinstance(obj, dict) and turn_fields.intersection(obj):
-            return obj, "whole"
-        return None, "not_turn"
-    import re
-    # Strip a provider-tagged leading scratch block, never tag content
-    # inside a real JSON string.
-    raw = re.sub(r"^\s*<think>.*?</think>", "", raw, count=1, flags=re.DOTALL | re.IGNORECASE)
-    # A JSON fence is an explicit output boundary, unlike an inline example.
-    fenced = []
-    for block in re.finditer(r"```(?:json)?[ \t]*\r?\n(.*?)```", raw, re.DOTALL | re.IGNORECASE):
-        try:
-            obj = decoder.decode(block[1].strip())
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(obj, dict) and turn_fields.intersection(obj):
-            fenced.append(obj)
-            if len(fenced) > 1:
-                return None, "ambiguous_fences"
-    if fenced:
-        return fenced[0], "fenced"
-    candidates = []
-    # Responses are already transport-capped. Bound decoding attempts on a
-    # maliciously fragmented response rather than scanning nested junk forever.
-    stop = attempts = 0
-    for match in re.finditer(r"[\[{]", raw):
-        if match.start() < stop:
-            continue
-        attempts += 1
-        if attempts > 512:
-            return None, "scan_limit"
-        try:
-            obj, stop = decoder.raw_decode(raw, match.start())
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(obj, dict) and turn_fields.intersection(obj):
-            if candidates:
-                return None, "ambiguous"
-            candidates.append(obj)
-    return (candidates[0], "embedded") if candidates else (None, "not_turn")
+    """Legacy narration reader with fence precedence; use parse_turn for runtime."""
+    return select_json_object(raw, fields=fields or _ACTION_ANCHORS, prefer_fenced=True)
 
 
 #: Per-turn evidence ceiling. A merge_interpretation union across turns is
@@ -193,68 +183,118 @@ def extract_narration_turn(
 EVIDENCE_PER_TURN_CAP = 16
 
 
-def coerce_turn(parsed: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Normalize one narration turn: drop undispatchable tool_calls entries.
+def _normalize_calls(calls: Any, *, preserve_invalid_args: bool = False) -> list[dict[str, Any]]:
+    """Accept the live `tool` alias, with a nonblank `name` winning.
 
-    Entries without a non-empty string ``name`` can never dispatch — drop
-    them here (logged) instead of burning a tool round on tool.unknown.
-    Raw-JSON fallbacks (structured output refused) frequently emit the key
-    ``tool`` instead of ``name`` (proven live: a full 8-turn cycle with
-    every call dropped); accept it as an alias, ``name`` winning on
-    conflict. Missing/invalid ``args`` become {}. A non-dict hypothesis
-    is wrapped.
+    A missing ``args`` means defaults. In a runtime proposal an explicitly
+    malformed value must reach dispatch as malformed, never as permission
+    to run a default call. Only the legacy coercer replaces it with ``{}``.
     """
-    if not isinstance(parsed, dict):
-        return None
-    # Scenario declaration (model-authored, engine-disposed). Normalize the
-    # shape only; the controller decides legality (mode/target/reason/basis).
-    intent = parsed.get("scenario_intent")
-    if intent is not None:
-        if not isinstance(intent, dict):
-            parsed["scenario_intent"] = {
-                "mode": "invalid", "raw": str(intent)[:200]}
-        else:
-            intent["mode"] = str(intent.get("mode") or "").strip().lower()
-    # Structural bound (lean thread): the judged evidence set must not
-    # outrun the repair budget. Cap per-turn entries (temporal primacy —
-    # lead citations first); merge_interpretation still unions across turns
-    # with dedupe. Dropped tail is logged, never silent.
-    #
-    # This MUST run before the tool_calls early-returns below: finalize /
-    # composition turns legitimately carry no `tool_calls` key, and the old
-    # ordering let them through uncapped (live 2026-10-20: a finalize turn
-    # shipped an unbounded evidence dump past the cap).
-    evidence = parsed.get("evidence")
-    if isinstance(evidence, list) and len(evidence) > EVIDENCE_PER_TURN_CAP:
-        log.warning("capping turn evidence %d → %d entries",
-                    len(evidence), EVIDENCE_PER_TURN_CAP)
-        parsed["evidence"] = evidence[:EVIDENCE_PER_TURN_CAP]
-    calls = parsed.get("tool_calls")
-    if calls is None:
-        return parsed
     if not isinstance(calls, list):
-        parsed["tool_calls"] = []
-        return parsed
+        return []
     kept: list[dict[str, Any]] = []
+    aliases = 0
     for call in calls:
         if not isinstance(call, dict):
             continue
         name = call.get("name")
-        if (not isinstance(name, str) or not name.strip()) and isinstance(
-            call.get("tool"), str
-        ) and call.get("tool").strip():
-            name = call.get("tool")
-            log.warning("coercing tool_call key 'tool' → 'name': %.120r", call)
         if not isinstance(name, str) or not name.strip():
-            log.warning("dropping tool_call without a registry name: %.120r", call)
-            continue
-        args = call.get("args")
-        kept.append({"name": name.strip(),
-                     "args": dict(args) if isinstance(args, dict) else {}})
-    parsed["tool_calls"] = kept
+            name = call.get("tool")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            aliases += 1
+        args = call.get("args", {})
+        if isinstance(args, dict):
+            args = dict(args)
+        elif not preserve_invalid_args:
+            args = {}
+        kept.append({"name": name.strip(), "args": args})
+    if aliases:
+        log.warning("coerced %d tool_call aliases 'tool' → 'name'", aliases)
+    if len(calls) != len(kept):
+        log.warning("dropped %d tool_calls without a registry name", len(calls) - len(kept))
+    return kept
+
+
+def _pick(value: Any, fields: Set[str]) -> Any:
+    # Malformed shapes remain visible to the owning validator, not converted
+    # into plausible-looking empty objects that might bypass its findings.
+    return {key: item for key, item in value.items() if key in fields} if isinstance(value, dict) else value
+
+
+def _normalize_evidence_and_intent(parsed: dict[str, Any]) -> None:
+    intent = parsed.get("scenario_intent")
+    if intent is not None:
+        if not isinstance(intent, dict):
+            parsed["scenario_intent"] = {"mode": "invalid", "raw": str(intent)[:200]}
+        else:
+            parsed["scenario_intent"] = {**intent, "mode": str(intent.get("mode") or "").strip().lower()}
+    # Lead citations first. The merged gate applies its separate budget.
+    evidence = parsed.get("evidence")
+    if isinstance(evidence, list) and len(evidence) > EVIDENCE_PER_TURN_CAP:
+        log.warning("capping turn evidence %d → %d entries", len(evidence), EVIDENCE_PER_TURN_CAP)
+        parsed["evidence"] = evidence[:EVIDENCE_PER_TURN_CAP]
+
+
+def _wrap_hypothesis(parsed: dict[str, Any]) -> None:
     hypothesis = parsed.get("hypothesis")
     if hypothesis is not None and not isinstance(hypothesis, dict):
         parsed["hypothesis"] = {"raw": hypothesis}
+
+
+def project_turn(candidate: dict[str, Any] | None, kind: TurnKind | str) -> dict[str, Any] | None:
+    """Project a selected candidate without altering it or granting authority.
+
+    Only explicit fields cross the handoff. Legacy model shapes are retained
+    where the existing validators can diagnose or repair them, including
+    malformed authored evidence and fields that need persistence checks.
+    For raw text, use parse_turn so JSON representation limits are enforced.
+    """
+    kind = TurnKind(kind)
+    contract = _TURN_CONTRACTS[kind]
+    if not isinstance(candidate, dict) or contract.anchors.isdisjoint(candidate):
+        return None
+    projected = _pick(candidate, contract.fields)
+    if kind is TurnKind.ASSESSMENT and "hypothesis_seed" in projected:
+        projected["hypothesis_seed"] = _pick(projected["hypothesis_seed"], {"H0", "H1"})
+    if kind is TurnKind.COLLAPSE:
+        if isinstance(projected.get("readings"), list):
+            projected["readings"] = [
+                _pick(reading, {"vector", "path", "value", "meaning"}) for reading in projected["readings"]
+            ]
+        waived = projected.get("not_applicable")
+        if waived is not None and (not isinstance(waived, list)
+                                   or not all(isinstance(vector, str) for vector in waived)):
+            # An optional, malformed waiver must not hide missing readings
+            # or crash coverage rendering after collapse's semantic gate.
+            projected.pop("not_applicable")
+            log.warning("discarded malformed not_applicable on collapse turn")
+    if "scenario_intent" in projected:
+        projected["scenario_intent"] = _pick(
+            projected["scenario_intent"], {"mode", "target_price", "horizon", "reason", "basis_path"},
+        )
+    _normalize_evidence_and_intent(projected)
+    _wrap_hypothesis(projected)
+
+    calls = candidate.get("tool_calls")
+    if contract.tools == "normalize" and calls is not None:
+        projected["tool_calls"] = _normalize_calls(calls, preserve_invalid_args=True)
+    elif contract.tools != "normalize":
+        if calls:
+            log.warning("discarded forbidden tool_calls on %s turn", kind)
+        if contract.tools == "empty":
+            projected["tool_calls"] = []
+    return projected
+
+
+def coerce_turn(parsed: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Legacy normalization without turn-specific permission filtering."""
+    if not isinstance(parsed, dict):
+        return None
+    _normalize_evidence_and_intent(parsed)
+    calls = parsed.get("tool_calls")
+    if calls is not None:
+        parsed["tool_calls"] = _normalize_calls(calls)
+        if isinstance(calls, list):
+            _wrap_hypothesis(parsed)
     return parsed
-
-
