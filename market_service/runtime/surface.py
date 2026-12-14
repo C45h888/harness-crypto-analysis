@@ -42,6 +42,10 @@ CLOSED_PREFIXES: tuple[str, ...] = (
     "telemetry.",    # operational telemetry
     "agent.",        # another agent's memory
     "poller.",       # control-plane state
+    # The inference cycle is the OOAgent's product, not market data. Hermes
+    # interprets the evidence itself; serving the engine's conclusions (and
+    # the FSM state embedded in them) would couple the two planes.
+    "inference.",
 )
 
 #: Key-keeping internals that look like data and are not.
@@ -51,12 +55,6 @@ CLOSED_EXACT: dict[str, str] = {
 
 #: Postgres series this runtime exposes. ``(series, table, meaning)``.
 READABLE_POSTGRES: tuple[tuple[str, str, str], ...] = (
-    (
-        "runs", "canonical_output",
-        "Durable record of each inference cycle: status, terminal, window, "
-        "input hash, model version. The audit trail behind any claim about "
-        "what the system concluded, and when.",
-    ),
     (
         "substrate", "substrate_calculation",
         "Durable per-substrate calculation rows with their payloads, newest "
@@ -77,6 +75,7 @@ READABLE_POSTGRES: tuple[tuple[str, str, str], ...] = (
 
 #: Postgres tables that exist and are deliberately unreadable.
 CLOSED_POSTGRES: tuple[tuple[str, str], ...] = (
+    ("canonical_output", "The inference cycle's ledger — the OOAgent's product, not market evidence."),
     ("agent_memory", "Another agent's memory. It is not evidence about the market."),
     ("governance_ledger", "Governance projections — the audit of plane legality, not market evidence."),
     ("runtime_telemetry_event", "Operational telemetry, not market evidence."),
@@ -145,6 +144,11 @@ def _closure_rule(ns: Namespace) -> tuple[bool, str]:
             return False, "Another agent's memory. It is not evidence about the market."
         if ns.id.startswith("poller."):
             return False, "Control-plane state, not evidence."
+        if ns.id.startswith("inference."):
+            return False, (
+                "The OOAgent's own conclusions and FSM state. Hermes "
+                "interprets the evidence itself; this is not its input."
+            )
     return True, ""
 
 
@@ -274,8 +278,10 @@ def tool_schemas() -> list[dict[str, Any]]:
                 "(runs, substrate, evidence, tape) are durable history. "
                 "`null` means the value was not provided — never zero, never "
                 "unknown. A closed namespace is refused with the reason; "
-                "report the refusal instead of retrying. Call with `count` to "
-                "bound a stream. Read the declaration with "
+                "report the refusal instead of retrying. `count` bounds a "
+                "stream. `data.projection.omitted` lists any nested path the "
+                "view left out — an absent field with that list is a cut-off, "
+                "not a fact. Read the declaration with "
                 "`namespace=\"__surface__\"` (no symbol needed)."
             ),
             "parameters": {
@@ -331,6 +337,7 @@ def tool_schemas() -> list[dict[str, Any]]:
 _CLOSED_FAMILIES: tuple[tuple[str, str], ...] = (
     ("*.supervisor", "Worker heartbeats — liveness, not evidence."),
     ("raw.dedupe", "Poller write-path housekeeping."),
+    ("inference.*, postgres.runs", "The OOAgent's conclusions and FSM state — not market evidence, and never this agent's input."),
     ("governance.*, telemetry.*, agent.artifacts, poller.*", "Not market evidence."),
 )
 

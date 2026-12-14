@@ -64,10 +64,12 @@ class DeclarationShapeTests(unittest.TestCase):
                       "micro.events", "derivatives.stream"):
             self.assertIn(ns_id, readable)
 
-    def test_the_interpretation_is_readable(self):
+    def test_the_interpretation_is_closed(self):
+        # Hermes interprets evidence itself; the OOAgent's conclusions (and
+        # the FSM state embedded in them) are not its input.
         readable = surface.readable_redis_ids()
-        self.assertIn("inference.latest", readable)
-        self.assertIn("inference.stream", readable)
+        self.assertNotIn("inference.latest", readable)
+        self.assertNotIn("inference.stream", readable)
 
     def test_operational_planes_stay_closed(self):
         readable = surface.readable_redis_ids()
@@ -102,7 +104,7 @@ class DeclarationShapeTests(unittest.TestCase):
 class RefusalTests(unittest.TestCase):
     def test_readable_namespace_resolves_to_its_spec(self):
         self.assertEqual(surface.require_readable("substrate.tape").id, "substrate.tape")
-        self.assertEqual(surface.require_readable("inference.latest").id, "inference.latest")
+        self.assertEqual(surface.require_readable("micro.book").id, "micro.book")
 
     def test_governance_is_refused_with_the_reason(self):
         with self.assertRaises(surface.SurfaceRefusal) as ctx:
@@ -124,11 +126,16 @@ class PostgresClassificationTests(unittest.TestCase):
                      "inference_artifact", "signal_event", "market_snapshot"):
             self.assertNotIn(dead, surface.KNOWN_POSTGRES_TABLES)
 
-    def test_four_series_are_readable(self):
+    def test_three_series_are_readable(self):
         self.assertEqual(
             [series for series, _, _ in surface.READABLE_POSTGRES],
-            ["runs", "substrate", "evidence", "tape"],
+            ["substrate", "evidence", "tape"],
         )
+
+    def test_the_inference_ledger_is_closed(self):
+        self.assertIn("canonical_output",
+                      [table for table, _ in surface.CLOSED_POSTGRES])
+        self.assertNotIn("runs", surface.POSTGRES_SERIES)
 
     def test_every_closed_table_has_a_reason(self):
         for table, reason in surface.CLOSED_POSTGRES:
@@ -158,8 +165,9 @@ class PromptRenderingTests(unittest.TestCase):
         text = surface.prompt_section()
         self.assertIn("Redis live projections", text)
         self.assertIn("Postgres durable series", text)
-        self.assertIn("inference.latest", text)
+        self.assertIn("substrate.tape", text)
         self.assertIn("raw.stream", text)
+        self.assertNotIn("inference.latest", text)
 
     def test_prompt_marks_closed_families(self):
         text = surface.prompt_section()

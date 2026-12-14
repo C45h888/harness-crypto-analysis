@@ -45,10 +45,6 @@ PAYLOADS: dict[str, Any] = {
         "regime": "balanced", "cvd_1m": 12_345.5, "nested": {"a": 1, "b": {"c": 2}},
         "trades": [{"p": 1}, {"p": 2}, {"p": 3}],
     },
-    "inference.latest": {
-        "symbol": "SOLUSDT", "status": "validated", "terminal": "settled",
-        "generated_at": "2026-01-01T00:00:00+00:00",
-    },
     "raw.stream": [{"observed_at_ms": 1_700_000_000_000, "price": 101.5}],
 }
 
@@ -76,12 +72,12 @@ class RedisReadTests(unittest.TestCase):
         self.assertIn("regime", envelope["data"]["payload"])
         self.assertIsNotNone(envelope["data"]["age_ms"])
 
-    def test_interpretation_is_readable(self):
+    def test_interpretation_is_refused(self):
         envelope = run(probe.dispatch(
             "ns.read", {"namespace": "inference.latest", "symbol": "SOLUSDT"},
             store=FakeStore(PAYLOADS)))
-        self.assertEqual(envelope["status"], "ok")
-        self.assertEqual(envelope["data"]["payload"]["status"], "validated")
+        self.assertEqual(envelope["status"], "refused")
+        self.assertIn("OOAgent", envelope["reason"])
 
     def test_raw_stream_is_readable_and_bounded(self):
         store = FakeStore(PAYLOADS)
@@ -141,7 +137,8 @@ class SurfaceNamespaceTests(unittest.TestCase):
         assert_envelope(self, envelope)
         self.assertEqual(envelope["status"], "ok")
         data = envelope["data"]
-        self.assertIn("inference.latest", data["redis"]["readable"])
+        self.assertIn("substrate.tape", data["redis"]["readable"])
+        self.assertIn("inference.latest", data["redis"]["closed"])
         self.assertIn("raw.stream", data["redis"]["readable"])
         self.assertIn("governance.latest", data["redis"]["closed"])
         self.assertEqual(data["unclassified"], [])
@@ -164,7 +161,7 @@ class PostgresReadTests(unittest.TestCase):
             return rows
 
         envelope = run(probe.dispatch(
-            "ns.read", {"namespace": "runs", "symbol": "SOLUSDT"},
+            "ns.read", {"namespace": "evidence", "symbol": "SOLUSDT"},
             history_fetch=fake))
         assert_envelope(self, envelope)
         self.assertEqual(envelope["status"], "ok")
@@ -176,7 +173,7 @@ class PostgresReadTests(unittest.TestCase):
             raise history.HistoryUnavailable("READER_DATABASE_URL is not set")
 
         envelope = run(probe.dispatch(
-            "ns.read", {"namespace": "runs", "symbol": "SOLUSDT"},
+            "ns.read", {"namespace": "evidence", "symbol": "SOLUSDT"},
             history_fetch=boom))
         assert_envelope(self, envelope)
         self.assertEqual(envelope["status"], "error")
@@ -268,26 +265,27 @@ class ViewModeTests(unittest.TestCase):
     """A read must be citable, not a 123k blob that collapses to a preview."""
 
     def test_dict_payload_is_projected_by_default(self):
-        store = FakeStore({"inference.latest": {
-            "status": "validated", "answer": {"headline": "up"},
-            "deep": {"a": {"b": {"c": 1}}},
+        store = FakeStore({"substrate.tape": {
+            "status": "ok", "deep": {"a": {"b": {"c": 1}}}, "late": 7,
         }})
         envelope = run(probe.dispatch(
-            "ns.read", {"namespace": "inference.latest", "symbol": "SOLUSDT"},
+            "ns.read", {"namespace": "substrate.tape", "symbol": "SOLUSDT"},
             store=store))
         self.assertEqual(envelope["status"], "ok")
         self.assertEqual(envelope["data"]["mode"], "view")
-        self.assertEqual(envelope["data"]["payload"]["answer.headline"], "up")
-        self.assertLess(envelope["budget_receipt"]["chars"], 8000)
+        self.assertEqual(envelope["data"]["payload"]["deep.a.b.c"], 1)
+        # a scalar AFTER a nested record must still be in frame
+        self.assertEqual(envelope["data"]["payload"]["late"], 7)
+        self.assertTrue(envelope["data"]["projection"]["complete"])
 
     def test_full_mode_returns_the_payload_whole(self):
-        store = FakeStore({"inference.latest": {"status": "validated"}})
+        store = FakeStore({"substrate.tape": {"status": "ok"}})
         envelope = run(probe.dispatch(
-            "ns.read", {"namespace": "inference.latest", "symbol": "SOLUSDT",
+            "ns.read", {"namespace": "substrate.tape", "symbol": "SOLUSDT",
                         "mode": "full"},
             store=store))
         self.assertEqual(envelope["data"]["mode"], "full")
-        self.assertEqual(envelope["data"]["payload"]["status"], "validated")
+        self.assertEqual(envelope["data"]["payload"]["status"], "ok")
 
     def test_stream_entries_are_projected_per_entry(self):
         store = FakeStore({"raw.stream": [

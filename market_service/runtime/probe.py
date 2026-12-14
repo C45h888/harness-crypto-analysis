@@ -116,6 +116,74 @@ def scalars(
     return out
 
 
+def project(
+    payload: Any, *, max_fields: int = 48, depth: int = 3,
+) -> tuple[Any, list[str]]:
+    """Bounded view that never starves a top-level field.
+
+    Depth 0 is **guaranteed**: every scalar key is emitted before any nesting
+    is considered. The old flattener spent its budget depth-first, so a big
+    nested record (an engine `run_record`, a 1 000-level book) pushed later
+    top-level fields out of frame — and the model, seeing them absent,
+    concluded the payload did not carry them. A view may be partial; it may
+    not silently be wrong about shape.
+
+    Returns ``(view, omitted)`` where *omitted* names the dict paths that did
+    not fit. Empty ``omitted`` + a full depth-0 set means the view is
+    complete at the top level.
+    """
+    if not isinstance(payload, dict):
+        return _scalars_flat(payload), []
+
+    view: dict[str, Any] = {}
+    omitted: list[str] = []
+    nested: list[tuple[str, dict[str, Any]]] = []
+
+    # Pass 1 — every depth-0 scalar, unconditionally.
+    for key, value in payload.items():
+        if isinstance(value, dict):
+            nested.append((key, value))
+        elif isinstance(value, (list, tuple)):
+            view[key] = f"[{len(value)} items]"
+        else:
+            view[key] = _leaf(value)
+
+    # Pass 2 — nesting, only with what is left.
+    for key, value in nested:
+        if len(view) >= max_fields:
+            omitted.append(key)
+            continue
+        _walk(value, f"{key}.", depth - 1, view, max_fields, omitted)
+
+    return view, omitted
+
+
+def _walk(
+    node: dict[str, Any], prefix: str, remaining: int,
+    out: dict[str, Any], max_fields: int, omitted: list[str],
+) -> None:
+    for key, value in node.items():
+        if len(out) >= max_fields:
+            omitted.append(prefix.rstrip("."))
+            return
+        path = f"{prefix}{key}"
+        if isinstance(value, dict):
+            if remaining > 0:
+                _walk(value, f"{path}.", remaining - 1, out, max_fields, omitted)
+            else:
+                omitted.append(path)
+        elif isinstance(value, (list, tuple)):
+            out[path] = f"[{len(value)} items]"
+        else:
+            out[path] = _leaf(value)
+
+
+def _scalars_flat(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, list):
+        return {"__list__": f"{len(payload)} items"}
+    return {"__value__": _leaf(payload)}
+
+
 def _age_ms(payload: Any) -> int | None:
     """Read-time age from whichever timestamp the plane publishes."""
     if isinstance(payload, list):
@@ -263,16 +331,17 @@ async def read_tool(
 
     view = "full" if str(mode or "").lower() == "full" else "view"
     payload: Any = raw_payload
+    omitted: list[str] = []
     if present and view == "view":
-        # A whole inference cycle is ~123k of JSON and a raw window is ~19k:
-        # both would collapse to a preview the model cannot cite. The default
-        # view is a bounded, citable projection; `mode="full"` is the escape
-        # hatch for the rare deep read.
         if isinstance(raw_payload, list):
-            payload = [scalars(entry, max_fields=24, depth=2)
-                       for entry in raw_payload[:limit]]
+            projected = []
+            for index, entry in enumerate(raw_payload[:limit]):
+                entry_view, entry_omitted = project(entry, max_fields=24, depth=2)
+                projected.append(entry_view)
+                omitted.extend(f"[{index}].{path}" for path in entry_omitted)
+            payload = projected
         elif isinstance(raw_payload, dict):
-            payload = scalars(raw_payload, max_fields=40, depth=3)
+            payload, omitted = project(raw_payload, max_fields=48, depth=3)
 
     return _envelope(
         "ns.read",
@@ -285,6 +354,13 @@ async def read_tool(
             "mode": view,
             "age_ms": age,
             "payload": payload,
+            # Explicit, so absence is never mistaken for non-existence.
+            "projection": {
+                "complete": not omitted,
+                "shown": len(payload) if isinstance(payload, (dict, list)) else 0,
+                "omitted": omitted[:20],
+                "omitted_count": len(omitted),
+            },
         },
         segment="ledger", mode="snapshot",
         status="ok" if present else "empty",

@@ -4,7 +4,7 @@
     {
       "name": "ns.read",
       "exposed": "ns_read",
-      "description": "Read one namespace of the runtime. Redis namespaces are live projections (each with age_ms); the Postgres series (runs, substrate, evidence, tape) are durable history. `null` means the value was not provided \u2014 never zero, never unknown. A closed namespace is refused with the reason; report the refusal instead of retrying. Call with `count` to bound a stream. Read the declaration with `namespace=\"__surface__\"` (no symbol needed).",
+      "description": "Read one namespace of the runtime. Redis namespaces are live projections (each with age_ms); the Postgres series (runs, substrate, evidence, tape) are durable history. `null` means the value was not provided \u2014 never zero, never unknown. A closed namespace is refused with the reason; report the refusal instead of retrying. `count` bounds a stream. `data.projection.omitted` lists any nested path the view left out \u2014 an absent field with that list is a cut-off, not a fact. Read the declaration with `namespace=\"__surface__\"` (no symbol needed).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -26,8 +26,6 @@
               "derivatives.latest",
               "derivatives.stream",
               "evidence",
-              "inference.latest",
-              "inference.stream",
               "micro.book",
               "micro.events",
               "micro.evidence",
@@ -37,7 +35,6 @@
               "micro.status.events",
               "raw.latest",
               "raw.stream",
-              "runs",
               "substrate",
               "substrate.anchors",
               "substrate.anchors.events",

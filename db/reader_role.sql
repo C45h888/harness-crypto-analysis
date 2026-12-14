@@ -31,7 +31,6 @@ REVOKE ALL PRIVILEGES ON SCHEMA public FROM interpret_ro;
 GRANT CONNECT ON DATABASE :"db" TO interpret_ro;
 GRANT USAGE ON SCHEMA public TO interpret_ro;
 GRANT SELECT ON
-    canonical_output,
     substrate_calculation,
     microstructure_evidence,
     microstructure_event_tape
@@ -41,7 +40,8 @@ TO interpret_ro;
 -- unreadable by this role.
 DO $$
 BEGIN
-    IF has_table_privilege('interpret_ro', 'agent_memory', 'SELECT')
+    IF has_table_privilege('interpret_ro', 'canonical_output', 'SELECT')
+       OR has_table_privilege('interpret_ro', 'agent_memory', 'SELECT')
        OR has_table_privilege('interpret_ro', 'governance_ledger', 'SELECT')
        OR has_table_privilege('interpret_ro', 'runtime_telemetry_event', 'SELECT')
     THEN

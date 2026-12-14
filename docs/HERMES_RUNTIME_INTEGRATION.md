@@ -789,3 +789,62 @@ No terminal, no file tools, no repository write, no Redis or Postgres
 credential, no control plane, no exchange. It can read all market data and
 its own interpretation, run Python over what it read, search the web, keep
 notes, and answer.
+
+---
+
+## 15. Revision — decouple from the OOAgent, no silent cut-offs (2026-12-14)
+
+### 15.1 The inference plane is closed
+
+Hermes interprets market evidence itself. It does not consume the OOAgent's
+conclusions, its FSM state, or its fitting output — so `inference.*` (both
+namespaces) and the `canonical_output` ledger are now closed and the
+`interpret_ro` grant on that table is revoked.
+
+This also removes the leak by construction rather than by filtering:
+`inference.latest` embedded `run_record.deterministic_state` (acquisition
+gates, plan, ledger), and no projection can be trusted to keep that hidden
+forever. The namespace is gone from the surface, so there is nothing to
+filter.
+
+Surface after the change: **47 readable / 33 closed**; three durable series
+(`substrate`, `evidence`, `tape`).
+
+### 15.2 The projection can no longer starve a top-level field
+
+`scalars()` walked depth-first, so a large nested record spent the field
+budget before later top-level keys were reached. Measured on the live
+payload: 21 of 40 fields were `run_record.*`, and `terminal` — which *is* in
+the stored document — never appeared. The agent concluded the namespace did
+not carry it and cross-referenced Postgres to compensate.
+
+`project()` is two-pass: **every depth-0 scalar is emitted first**, then
+nesting spends whatever is left. It returns an `omitted` list, and the read
+carries `data.projection = {complete, shown, omitted, omitted_count}`.
+
+Live check on `substrate.tape`:
+
+```
+depth-0 keys: schema_version, substrate, symbol, status, observed_at_ms,
+              computed_at_ms, missing_inputs        (all present)
+omitted:      output.futures_flow, output, provenance, horizons
+complete:     false
+```
+
+The view is partial and says so. An absent field with a non-empty `omitted`
+list is a cut-off; an absent field with `complete: true` is a fact.
+
+### 15.3 Boundary re-verified
+
+```
+pg canonical_output            -> refused (InsufficientPrivilegeError)
+pg substrate_calculation       -> allowed
+pg microstructure_event_tape   -> allowed
+redis write / KEYS             -> NOPERM
+```
+
+### 15.4 Open question
+
+`micro.evidence` is the price-impact fit product. It is market evidence, but
+it is produced by a fitting process. It stays readable unless the operator
+says "fitting output" meant this too.
