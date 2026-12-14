@@ -80,11 +80,12 @@ class ShippedProfileTests(unittest.TestCase):
 
     def test_the_tool_list_is_the_boundary(self):
         config = yaml.safe_load((self.home / "config.yaml").read_text())
-        # No terminal, no code execution, no file tools — by omission.
         for surface in ("cli", "telegram"):
             toolsets = config["platform_toolsets"][surface]
             self.assertIn("market", toolsets)
-            for forbidden in ("terminal", "code_execution", "file", "browser"):
+            self.assertIn("code_execution", toolsets)
+            # No shell, no repository write access, no browser.
+            for forbidden in ("terminal", "file", "browser", "delegation"):
                 self.assertNotIn(forbidden, toolsets)
 
     def test_the_plugin_is_enabled_and_installed(self):
@@ -107,8 +108,8 @@ class ShippedProfileTests(unittest.TestCase):
 
     def test_runtime_map_and_doctrine_are_installed(self):
         runtime_map = (self.home / "workspace" / "HERMES.md").read_text()
-        self.assertIn("reachable only through the five `market_*` tools", runtime_map)
-        self.assertIn("There is no terminal, code-execution", runtime_map)
+        self.assertIn("only through the `ns.read` tool", runtime_map)
+        self.assertIn("no terminal and no file tools", runtime_map)
 
         doctrine = self.home / "skills" / "market-doctrine" / "SKILL.md"
         self.assertTrue(doctrine.is_file())

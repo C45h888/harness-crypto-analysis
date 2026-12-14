@@ -1,9 +1,12 @@
-"""The five tools the interpretation runtime calls.
+"""The read tool the interpretation runtime calls.
 
-One implementation, two front doors: ``probe_server`` (HTTP, what the Hermes
+One tool — ``ns.read`` — shaped like the engine's own ``ns.read``: the
+namespace is data, not API surface. A new projection must not require a new
+tool, and the model should not have to learn a name per plane.
+
+Two front doors, one implementation: ``probe_server`` (HTTP, what the Hermes
 plugin talks to) and ``probe_cli`` (direct, for tests and operators). Both go
-through :func:`dispatch`, so a tool cannot behave differently depending on
-how it was invoked.
+through :func:`dispatch`.
 
 Discipline carried from the interaction plane:
 
@@ -29,24 +32,15 @@ from market_service.runtime import history, read_paths, surface
 from market_service.runtime.redis_store import NAMESPACES, RedisRuntimeStore
 from market_service.runtime.scope import DEFAULT_SYMBOL, DEFAULT_VENUE
 
-DEFAULT_STREAM_COUNT = 3
-MAX_STREAM_COUNT = 20
+TOOL_NAMES: tuple[str, ...] = ("ns.read",)
 
-TOOL_NAMES: tuple[str, ...] = (
-    "market.surface",
-    "market.availability",
-    "market.snapshot",
-    "market.read",
-    "market.history",
-)
+SURFACE_NAMESPACE = "__surface__"
 
-_MAX_FIELDS = 24
-# Snapshot is the one tool that reads every plane at once: it has to stay
-# under the tool-result inline limit (~8k) or the envelope collapses to a
-# preview the model cannot cite. Ten scalars per namespace is the lever.
-SNAPSHOT_MAX_FIELDS = 10
-_HISTORY_MAX_FIELDS = 24
+DEFAULT_COUNT = 5
+MAX_COUNT = 50
+
 _MAX_STRING = 120
+_HISTORY_MAX_FIELDS = 24
 
 _store: RedisRuntimeStore | None = None
 
@@ -94,14 +88,9 @@ def _leaf(value: Any) -> Any:
 
 
 def scalars(
-    payload: Any, *, max_fields: int = _MAX_FIELDS, depth: int = 2,
+    payload: Any, *, max_fields: int = _HISTORY_MAX_FIELDS, depth: int = 2,
 ) -> dict[str, Any]:
-    """Flatten a payload to bounded scalars. Lists become a count, not a dump.
-
-    Deterministic: insertion order of the source dict, no sorting, no
-    reformatting. The point is that the agent can cite ``fields.<path>``
-    without the probe shipping a whole book or a whole window.
-    """
+    """Flatten a payload to bounded scalars. Lists become a count, not a dump."""
     out: dict[str, Any] = {}
     if not isinstance(payload, dict):
         if isinstance(payload, list):
@@ -159,6 +148,13 @@ def _venue(value: Any) -> str:
     return (str(value).strip().lower() if value else "") or DEFAULT_VENUE
 
 
+def _count(value: Any) -> int:
+    try:
+        return max(1, min(int(value), MAX_COUNT))
+    except (TypeError, ValueError):
+        return DEFAULT_COUNT
+
+
 def _envelope(
     tool: str, data: Any, *, segment: str, mode: str,
     status: str = "ok", reason: str | None = None,
@@ -170,126 +166,36 @@ def _envelope(
         status=status, reason=reason)
 
 
-def _error(tool: str, reason: str, *, data: Any | None = None) -> dict[str, Any]:
+def _error(reason: str, *, data: Any | None = None) -> dict[str, Any]:
     return _envelope(
-        tool, data if data is not None else {}, segment="control",
+        "ns.read", data if data is not None else {}, segment="control",
         mode="compact", status="error", reason=reason)
 
 
 # ---------------------------------------------------------------------------
-# The tools
+# The tool
 # ---------------------------------------------------------------------------
 
-async def surface_tool() -> dict[str, Any]:
-    """The declaration itself — no I/O, so it always answers."""
-    return _envelope(
-        "market.surface", surface.surface(), segment="control", mode="compact")
+def surface_payload() -> dict[str, Any]:
+    """The declaration as maps, not lists.
 
-
-async def availability_tool(
-    store: RedisRuntimeStore | None = None,
-    symbol: Any = None,
-    venue: Any = None,
-    *,
-    history_fetch: Any = None,
-) -> dict[str, Any]:
-    """Presence and staleness per readable namespace, plus the durable side."""
-    sym, ven = _symbol(symbol), _venue(venue)
-    store = store or get_store()
-    fetch = history_fetch or history.fetch
-
-    rows: list[dict[str, Any]] = []
-    for ns in surface.readable_redis_namespaces():
-        spec = NAMESPACES[ns.id]
-        try:
-            payload = await store.read(
-                ns.id, ids=_ids(spec.template, sym, ven), count=1)
-        except Exception as exc:  # noqa: BLE001 — one failing plane is not a dead probe
-            rows.append({"namespace": ns.id, "present": False,
-                         "error": f"{type(exc).__name__}: {exc}"})
-            continue
-        present = payload is not None and payload != []
-        rows.append({
-            "namespace": ns.id,
-            "present": present,
-            "age_ms": _age_ms(payload) if present else None,
-        })
-
-    try:
-        await fetch("runs", sym, venue=ven, limit=1)
-        postgres: dict[str, Any] = {"available": True}
-    except Exception as exc:  # noqa: BLE001 — durable history is optional
-        postgres = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
-
-    data = {
-        "symbol": sym,
-        "venue": ven,
-        "as_of_ms": int(time.time() * 1000),
-        "redis": rows,
-        "postgres": postgres,
-        "present": [row["namespace"] for row in rows if row["present"]],
+    A 49-entry list trips the segment's list cap and comes back as a
+    ``__truncated__`` envelope — the one response that must never be
+    partial. Maps carry the same information and are not capped.
+    """
+    return {
+        "version": surface.SURFACE_VERSION,
+        "redis": {
+            "readable": {ns.id: ns.kind for ns in surface.readable_redis_namespaces()},
+            "closed": {item["id"]: item["reason"]
+                       for item in surface.closed_redis_namespaces()},
+        },
+        "postgres": {
+            "readable": {series: table for series, table, _ in surface.READABLE_POSTGRES},
+            "closed": {table: reason for table, reason in surface.CLOSED_POSTGRES},
+        },
+        "unclassified": surface.validate(),
     }
-    return _envelope(
-        "market.availability", data, segment="warm", mode="compact",
-        status="ok" if data["present"] else "empty",
-        reason=None if data["present"] else "no readable namespace holds data for this identity")
-
-
-async def snapshot_tool(
-    store: RedisRuntimeStore | None = None,
-    symbol: Any = None,
-    venue: Any = None,
-) -> dict[str, Any]:
-    """A bounded index of the current picture — not a dump."""
-    sym, ven = _symbol(symbol), _venue(venue)
-    store = store or get_store()
-
-    namespaces: dict[str, Any] = {}
-    for ns in surface.readable_redis_namespaces():
-        spec = NAMESPACES[ns.id]
-        try:
-            payload = await store.read(
-                ns.id, ids=_ids(spec.template, sym, ven), count=DEFAULT_STREAM_COUNT)
-        except Exception as exc:  # noqa: BLE001
-            namespaces[ns.id] = {"available": False,
-                                 "error": f"{type(exc).__name__}: {exc}"}
-            continue
-        present = payload is not None and payload != []
-        namespaces[ns.id] = (
-            {"available": True, "age_ms": _age_ms(payload),
-                 "fields": scalars(payload, max_fields=SNAPSHOT_MAX_FIELDS)}
-            if present else {"available": False}
-        )
-
-    try:
-        price, source = await read_paths.read_live_price(store, sym, ven)
-    except Exception:  # noqa: BLE001 — a missing price must not fail the snapshot
-        price, source = None, None
-
-    available = [key for key, row in namespaces.items() if row.get("available")]
-    failed = [key for key, row in namespaces.items() if row.get("error")]
-    data = {
-        "symbol": sym,
-        "venue": ven,
-        "as_of_ms": int(time.time() * 1000),
-        "live_price": {"value": price, "source": source},
-        "namespaces": namespaces,
-        "available": available,
-        "failed": failed,
-    }
-    # "Empty" and "unreadable" are different answers. A probe that cannot see
-    # the runtime must say so, or the model reports an auth/deployment fault
-    # as a quiet market — the worst failure mode an interpreter can have.
-    if not available and failed and len(failed) == len(namespaces):
-        return _envelope(
-            "market.snapshot", data, segment="ledger", mode="snapshot",
-            status="error",
-            reason="every plane read failed — the probe cannot see the runtime "
-                   "(check the Redis credential and the probe's own logs)")
-    return _envelope(
-        "market.snapshot", data, segment="ledger", mode="snapshot",
-        status="ok" if available else "empty",
-        reason=None if available else "nothing is published for this identity yet")
 
 
 async def read_tool(
@@ -298,78 +204,91 @@ async def read_tool(
     symbol: Any = None,
     venue: Any = None,
     count: Any = None,
-) -> dict[str, Any]:
-    """One declared namespace, whole, or a refusal carrying the reason."""
-    try:
-        spec = surface.require_readable(namespace)
-    except surface.SurfaceRefusal as exc:
-        return _envelope(
-            "market.read",
-            {"namespace": namespace, "refused": True, "symbol": _symbol(symbol)},
-            segment="ledger", mode="snapshot",
-            status="refused", reason=exc.reason)
-
-    sym, ven = _symbol(symbol), _venue(venue)
-    store = store or get_store()
-    try:
-        entries = max(1, min(int(count or DEFAULT_STREAM_COUNT), MAX_STREAM_COUNT))
-    except (TypeError, ValueError):
-        entries = DEFAULT_STREAM_COUNT
-
-    payload = await store.read(
-        namespace, ids=_ids(spec.template, sym, ven), count=entries)
-    present = payload is not None and payload != []
-    data = {
-        "namespace": namespace,
-        "symbol": sym,
-        "venue": ven,
-        "age_ms": _age_ms(payload),
-        "payload": payload,
-    }
-    return _envelope(
-        "market.read", data, segment="ledger", mode="snapshot",
-        status="ok" if present else "empty",
-        reason=None if present else "the namespace is declared but holds nothing for this identity")
-
-
-async def history_tool(
-    series: str,
-    symbol: Any = None,
-    venue: Any = None,
     substrate: Any = None,
-    limit: Any = None,
+    mode: Any = None,
     *,
     history_fetch: Any = None,
 ) -> dict[str, Any]:
-    """One durable series, newest first, row-capped."""
-    sym, ven = _symbol(symbol), _venue(venue)
-    fetch = history_fetch or history.fetch
-    try:
-        rows = await fetch(
-            series, sym, venue=ven, substrate=substrate,
-            limit=history.clamp_limit(limit),
-        )
-    except Exception as exc:  # noqa: BLE001 — surfaced as a finding, not a crash
-        return _envelope(
-            "market.history",
-            {"series": series, "symbol": sym, "rows": []},
-            segment="history", mode="snapshot",
-            status="error", reason=f"{type(exc).__name__}: {exc}")
+    """Read one namespace — the whole read surface behind one name."""
+    name = (namespace or "").strip()
 
-    projected = [scalars(row, max_fields=_HISTORY_MAX_FIELDS) for row in rows]
+    if name == SURFACE_NAMESPACE:
+        return _envelope(
+            "ns.read", surface_payload(), segment="control", mode="compact")
+
+    sym, ven = _symbol(symbol), _venue(venue)
+    limit = _count(count)
+
+    if name in surface.POSTGRES_SERIES:
+        fetch = history_fetch or history.fetch
+        try:
+            rows = await fetch(name, sym, venue=ven, substrate=substrate, limit=limit)
+        except Exception as exc:  # noqa: BLE001 — surfaced as a finding
+            return _envelope(
+                "ns.read",
+                {"namespace": name, "source": "postgres-durable",
+                 "symbol": sym, "rows": []},
+                segment="history", mode="snapshot",
+                status="error", reason=f"{type(exc).__name__}: {exc}")
+        projected = [scalars(row) for row in rows]
+        return _envelope(
+            "ns.read",
+            {
+                "namespace": name,
+                "source": "postgres-durable",
+                "symbol": sym,
+                "venue": ven,
+                "substrate": substrate,
+                "limit": limit,
+                "rows": projected,
+            },
+            segment="history", mode="snapshot",
+            status="ok" if projected else "empty",
+            reason=None if projected else "the series holds nothing for this identity")
+
+    try:
+        spec = surface.require_readable(name)
+    except surface.SurfaceRefusal as exc:
+        return _envelope(
+            "ns.read",
+            {"namespace": name, "source": "redis-live", "refused": True, "symbol": sym},
+            segment="ledger", mode="snapshot",
+            status="refused", reason=exc.reason)
+
+    store = store or get_store()
+    raw_payload = await store.read(
+        name, ids=_ids(spec.template, sym, ven), count=limit)
+    present = raw_payload is not None and raw_payload != []
+    age = _age_ms(raw_payload)
+
+    view = "full" if str(mode or "").lower() == "full" else "view"
+    payload: Any = raw_payload
+    if present and view == "view":
+        # A whole inference cycle is ~123k of JSON and a raw window is ~19k:
+        # both would collapse to a preview the model cannot cite. The default
+        # view is a bounded, citable projection; `mode="full"` is the escape
+        # hatch for the rare deep read.
+        if isinstance(raw_payload, list):
+            payload = [scalars(entry, max_fields=24, depth=2)
+                       for entry in raw_payload[:limit]]
+        elif isinstance(raw_payload, dict):
+            payload = scalars(raw_payload, max_fields=40, depth=3)
+
     return _envelope(
-        "market.history",
+        "ns.read",
         {
-            "series": series,
+            "namespace": name,
+            "source": "redis-live",
             "symbol": sym,
             "venue": ven,
-            "substrate": substrate,
-            "limit": history.clamp_limit(limit),
-            "rows": projected,
+            "count": limit,
+            "mode": view,
+            "age_ms": age,
+            "payload": payload,
         },
-        segment="history", mode="snapshot",
-        status="ok" if projected else "empty",
-        reason=None if projected else "the series holds nothing for this identity")
+        segment="ledger", mode="snapshot",
+        status="ok" if present else "empty",
+        reason=None if present else "the namespace is declared but holds nothing for this identity")
 
 
 # ---------------------------------------------------------------------------
@@ -386,48 +305,29 @@ async def dispatch(
     """Run one tool by name. Always returns an envelope, never raises."""
     args = dict(params or {})
     try:
-        if tool == "market.surface":
-            return await surface_tool()
-        if tool == "market.availability":
-            return await availability_tool(
-                store, args.get("symbol"), args.get("venue"),
-                history_fetch=history_fetch)
-        if tool == "market.snapshot":
-            return await snapshot_tool(
-                store, args.get("symbol"), args.get("venue"))
-        if tool == "market.read":
-            namespace = args.get("namespace")
-            if not namespace:
-                return _error(tool, "`namespace` is required")
-            return await read_tool(
-                namespace, store, args.get("symbol"), args.get("venue"),
-                args.get("count"))
-        if tool == "market.history":
-            series = args.get("series")
-            if not series:
-                return _error(tool, "`series` is required")
-            return await history_tool(
-                series, args.get("symbol"), args.get("venue"),
-                args.get("substrate"), args.get("limit"),
-                history_fetch=history_fetch)
+        if tool != "ns.read":
+            return _error(f"unknown tool {tool!r}; known: {', '.join(TOOL_NAMES)}")
+        namespace = args.get("namespace")
+        if not namespace:
+            return _error("`namespace` is required (use __surface__ to list them)")
+        return await read_tool(
+            namespace, store, args.get("symbol"), args.get("venue"),
+            args.get("count"), args.get("substrate"), args.get("mode"),
+            history_fetch=history_fetch)
     except Exception as exc:  # noqa: BLE001 — a tool failure is an envelope
-        return _error(tool, f"{type(exc).__name__}: {exc}")
-    return _error(tool, f"unknown tool {tool!r}; known: {', '.join(TOOL_NAMES)}")
+        return _error(f"{type(exc).__name__}: {exc}")
 
 
 __all__ = [
-    "DEFAULT_STREAM_COUNT",
-    "MAX_STREAM_COUNT",
-    "SNAPSHOT_MAX_FIELDS",
+    "DEFAULT_COUNT",
+    "MAX_COUNT",
+    "SURFACE_NAMESPACE",
     "TOOL_NAMES",
-    "availability_tool",
     "close_store",
     "dispatch",
     "get_store",
-    "history_tool",
     "open_store",
     "read_tool",
     "scalars",
-    "snapshot_tool",
-    "surface_tool",
+    "surface_payload",
 ]

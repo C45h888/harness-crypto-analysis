@@ -57,12 +57,22 @@ _EVIDENCE_SQL = """
      LIMIT $3
 """
 
+_TAPE_SQL = """
+    SELECT update_id, symbol, venue, exchange_ts_ms, received_ts_ms,
+           payload, captured_at
+      FROM microstructure_event_tape
+     WHERE symbol = $1 AND venue = $2
+     ORDER BY exchange_ts_ms DESC
+     LIMIT $3
+"""
+
 _JSON_COLUMNS = frozenset({
     "coverage", "price_impact_fit", "sensitivity_fit", "depth_scaling_fit",
     "payload", "trigger", "freshness", "missing_inputs",
 })
 _TIME_COLUMNS = frozenset({
     "generated_at", "completed_at", "observed_at", "computed_at", "created_at",
+    "captured_at",
 })
 
 
@@ -142,6 +152,8 @@ async def fetch(
         sql, args = _SUBSTRATE_SQL, (sym, name, rows)
     elif series == "evidence":
         sql, args = _EVIDENCE_SQL, (sym, venue or "futures", rows)
+    elif series == "tape":
+        sql, args = _TAPE_SQL, (sym, venue or "futures", rows)
     else:
         raise ValueError(f"unknown series {series!r}")
 

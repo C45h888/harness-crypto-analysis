@@ -21,9 +21,9 @@ agent:
   # and demotes skills to names-only. `auto` is prompt-only, but this
   # instance is never a code workspace — make that explicit.
   coding_context: "off"
-  # The environment probe describes a Python toolchain this instance cannot
-  # execute (there is no terminal or code-execution toolset). A probe line
-  # the model cannot act on is noise, so it is off.
+  # The probe line names the container's Python toolchain. Code execution
+  # exists, so it is not useless — but it is one more fact the model carries
+  # every turn, and the doctrine already names what it may run. Off by choice.
   environment_probe: false
 
 skills:
@@ -34,14 +34,15 @@ skills:
 
 plugins:
   # Plugins are opt-in: discovery finds the directory, this list loads it.
-  # `market` is the five declared read tools (see hermes/plugins/market).
+  # `market` registers ns.read, the single door to the data.
   enabled: [market]
 
 platform_toolsets:
-  # The agent's whole capability set. No terminal, no code execution, no file
-  # tools: the tool list IS the boundary.
-  cli: [market, web, memory]
-  telegram: [market, web, memory, clarify]
+  # The agent's whole capability set: the read surface, the web, its own
+  # notes, and code execution so it can analyse what it reads. No terminal
+  # and no file tools — it does not edit the repository.
+  cli: [market, web, memory, code_execution]
+  telegram: [market, web, memory, clarify, code_execution]
 
 tool_output:
   max_bytes: 50000

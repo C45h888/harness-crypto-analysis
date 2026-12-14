@@ -34,7 +34,8 @@ async def _health(_request: web.Request) -> web.Response:
 
 
 async def _surface(_request: web.Request) -> web.Response:
-    return web.json_response(await probe.surface_tool())
+    return web.json_response(
+        await probe.dispatch("ns.read", {"namespace": probe.SURFACE_NAMESPACE}))
 
 
 async def _tool(request: web.Request) -> web.Response:

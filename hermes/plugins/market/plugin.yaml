@@ -1,7 +1,7 @@
 name: market
 version: 1.0.0
 description: >
-  The runtime's declared read surface, as five tools. Every call goes to the
+  The runtime's declared read surface, behind one tool (ns.read). Every call goes to the
   market probe over the internal toolplane network; this plugin holds no
   Redis or Postgres credential and cannot reach either store. Contracts are
   generated from the store's own declaration

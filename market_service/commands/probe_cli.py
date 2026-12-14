@@ -3,13 +3,13 @@
 Same functions as the HTTP server, with no socket in between — for tests and
 for an operator who wants one envelope on stdout while debugging.
 
-    python -m market_service.commands.probe_cli surface
-    python -m market_service.commands.probe_cli availability --symbol SOLUSDT
-    python -m market_service.commands.probe_cli snapshot --symbol SOLUSDT
     python -m market_service.commands.probe_cli read --namespace substrate.tape \
         --symbol SOLUSDT
-    python -m market_service.commands.probe_cli history --series runs \
-        --symbol SOLUSDT --limit 5
+    python -m market_service.commands.probe_cli read --namespace inference.latest \
+        --symbol SOLUSDT
+    python -m market_service.commands.probe_cli read --namespace runs \
+        --symbol SOLUSDT --count 5
+    python -m market_service.commands.probe_cli read --namespace __surface__
 
 Exit codes: 0 ok/empty, 1 error, 2 refused.
 """
@@ -38,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--namespace", default=None,
                         help="market.read: a namespace id from market.surface")
     parser.add_argument("--series", default=None,
-                        help="market.history: runs | substrate | evidence")
+                        help="deprecated alias for --namespace (a durable series)")
     parser.add_argument("--substrate", default=None,
                         help="market.history --series substrate: the worker name")
     parser.add_argument("--count", type=int, default=None,
@@ -50,8 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _params(args: argparse.Namespace) -> dict[str, object]:
     params: dict[str, object] = {}
-    for key in ("symbol", "venue", "namespace", "series", "substrate",
-                "count", "limit"):
+    if args.series and not args.namespace:
+        args.namespace = args.series
+    for key in ("symbol", "venue", "namespace", "substrate", "count", "limit"):
         value = getattr(args, key, None)
         if value is not None:
             params[key] = value

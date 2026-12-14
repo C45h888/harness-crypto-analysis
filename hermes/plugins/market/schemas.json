@@ -1,51 +1,10 @@
 {
-  "surface_version": 1,
+  "surface_version": 2,
   "tools": [
     {
-      "name": "market.surface",
-      "exposed": "market_surface",
-      "description": "The read declaration: every readable namespace and durable series, and every closed one with the reason it is closed. Call this first when a read is refused or before asking for something you have not read yet.",
-      "parameters": {
-        "type": "object",
-        "properties": {}
-      }
-    },
-    {
-      "name": "market.availability",
-      "exposed": "market_availability",
-      "description": "What is present and how stale, right now, per readable namespace and per durable series. Use it to choose a read instead of re-reading a wall.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "symbol": {
-            "type": "string",
-            "description": "Instrument, e.g. SOLUSDT."
-          }
-        },
-        "required": []
-      }
-    },
-    {
-      "name": "market.snapshot",
-      "exposed": "market_snapshot",
-      "description": "The current picture for one symbol: a bounded scalar projection of every readable Redis namespace with age_ms, plus the live price and its source. An index, not a dump \u2014 follow up with market.read for one namespace.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "symbol": {
-            "type": "string",
-            "description": "Instrument, e.g. SOLUSDT."
-          }
-        },
-        "required": [
-          "symbol"
-        ]
-      }
-    },
-    {
-      "name": "market.read",
-      "exposed": "market_read",
-      "description": "One declared Redis namespace, whole, bounded by the response budget. Refuses an undeclared or closed namespace and reports why.",
+      "name": "ns.read",
+      "exposed": "ns_read",
+      "description": "Read one namespace of the runtime. Redis namespaces are live projections (each with age_ms); the Postgres series (runs, substrate, evidence, tape) are durable history. `null` means the value was not provided \u2014 never zero, never unknown. A closed namespace is refused with the reason; report the refusal instead of retrying. Call with `count` to bound a stream. Read the declaration with `namespace=\"__surface__\"` (no symbol needed).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -53,33 +12,65 @@
             "type": "string",
             "enum": [
               "analysis.demand",
+              "analysis.demand.events",
               "analysis.liquidation",
+              "analysis.liquidation.events",
               "analysis.oi_analysis",
+              "analysis.oi_analysis.events",
               "analysis.regime",
+              "analysis.regime.events",
               "analysis.stage",
+              "analysis.stage.events",
               "analysis.wall_migration",
+              "analysis.wall_migration.events",
               "derivatives.latest",
+              "derivatives.stream",
+              "evidence",
+              "inference.latest",
+              "inference.stream",
+              "micro.book",
+              "micro.events",
               "micro.evidence",
               "micro.ofi",
+              "micro.raw",
               "micro.status",
+              "micro.status.events",
+              "raw.latest",
+              "raw.stream",
+              "runs",
+              "substrate",
               "substrate.anchors",
+              "substrate.anchors.events",
               "substrate.delta",
+              "substrate.delta.events",
               "substrate.density",
+              "substrate.density.events",
               "substrate.ladders",
+              "substrate.ladders.events",
               "substrate.large_print",
+              "substrate.large_print.events",
               "substrate.migration",
+              "substrate.migration.events",
               "substrate.oi",
+              "substrate.oi.events",
               "substrate.signals",
+              "substrate.signals.events",
               "substrate.tape",
+              "substrate.tape.events",
               "substrate.technicals",
+              "substrate.technicals.events",
               "substrate.tiers",
-              "substrate.volume_profile"
+              "substrate.tiers.events",
+              "substrate.volume_profile",
+              "substrate.volume_profile.events",
+              "tape",
+              "__surface__"
             ],
-            "description": "A namespace id from market.surface."
+            "description": "A Redis namespace id or a Postgres series. __surface__ returns the readable/closed declaration."
           },
           "symbol": {
             "type": "string",
-            "description": "Instrument, e.g. SOLUSDT."
+            "description": "Instrument, e.g. SOLUSDT (not needed for __surface__)."
           },
           "venue": {
             "type": "string",
@@ -93,49 +84,23 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 50,
-            "description": "Entries for a stream namespace (default 3)."
-          }
-        },
-        "required": [
-          "namespace",
-          "symbol"
-        ]
-      }
-    },
-    {
-      "name": "market.history",
-      "exposed": "market_history",
-      "description": "One durable Postgres series, newest first, bounded. The only way to see what the system concluded or computed before now.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "series": {
-            "type": "string",
-            "enum": [
-              "runs",
-              "substrate",
-              "evidence"
-            ],
-            "description": "Which durable series to read."
-          },
-          "symbol": {
-            "type": "string",
-            "description": "Instrument, e.g. SOLUSDT."
+            "description": "Entries for a stream namespace / rows for a series (default 5)."
           },
           "substrate": {
             "type": "string",
-            "description": "Required for series=substrate."
+            "description": "Worker name, required when namespace=substrate."
           },
-          "limit": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 50,
-            "description": "Rows, default 10."
+          "mode": {
+            "type": "string",
+            "enum": [
+              "view",
+              "full"
+            ],
+            "description": "view (default) projects a payload to bounded, citable scalars; full returns it whole and may truncate. Use full only for a specific deep read."
           }
         },
         "required": [
-          "series",
-          "symbol"
+          "namespace"
         ]
       }
     }

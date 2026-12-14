@@ -710,3 +710,82 @@ rather than inventing a number.
 
 No terminal, no code execution, no file tools, no browser. The tool list is
 the capability list. The gateway is still absent by design.
+
+---
+
+## 14. Revision — one reader, full data, code execution (2026-12-14)
+
+Three changes on the user's call, and what each cost.
+
+### 14.1 One tool instead of five
+
+`market.{surface,availability,snapshot,read,history}` are retired. The
+surface is now a single `ns.read` (exposed as `ns_read`), shaped like the
+engine's own reader: namespace, symbol, venue, count, mode, substrate.
+
+- The **namespace is data, not API surface** — a new projection no longer
+  needs a new tool, and the model learns one call.
+- `namespace="__surface__"` returns the declaration as **maps** (id → kind,
+  id → reason). A 49-entry list tripped the segment list cap and came back
+  `__truncated__`, which is the one response that must never be partial.
+- `mode="view"` (default) projects a payload to bounded, citable scalars.
+  This is not cosmetic: `inference.latest` is ~123k of JSON and a raw window
+  ~19k, both of which collapsed to a preview the model could not cite. With
+  the view, inference reads at 2 756 chars and raw at 1 670. `mode="full"`
+  is the escape hatch.
+
+### 14.2 Full data and the interpretation
+
+The closed set shrank to what is not market evidence:
+
+| Readable now | Was |
+|---|---|
+| every `substrate.*` / `analysis.*` `latest` **and** `.events` | latest only |
+| `raw.latest`, `raw.stream` | closed |
+| `micro.raw`, `micro.book`, `micro.events`, `micro.status.events` | closed |
+| `derivatives.stream` | closed |
+| `inference.latest`, `inference.stream` | closed |
+| Postgres: `runs`, `substrate`, `evidence`, **`tape`** | three tables |
+
+Still closed: `*.supervisor` heartbeats, `raw.dedupe`, governance, telemetry,
+`agent.artifacts`, `poller.*`. The split is 49 readable / 31 closed.
+`microstructure_event_tape` gained a SELECT grant, asserted positively in the
+role SQL alongside the negative checks.
+
+### 14.3 Code execution, no file tools
+
+`code_execution` is enabled; `terminal` and `file` are not. Verified:
+
+```
+"Use execute_code to compute the mean of 2, 4 and 6"  ->  MEAN=4.0
+"Call ns_read with inference.latest"                   ->  STATUS=ok AGE_MS=39351
+```
+
+Two consequences worth naming:
+
+1. **`execute_code` can reach the probe directly.** Python inside the sandbox
+   can POST to `MARKET_PROBE_URL`, which is how the agent obtained a refusal
+   for `governance.latest` after the schema's enum rejected it. That is not a
+   leak — it is proof that the *probe* is the enforcement point and the enum
+   is only UX. The declaration is checked server-side on every call.
+2. **Python can write to its own volume.** There is no file tool and no
+   terminal, and the doctrine forbids editing, but `execute_code` is a real
+   interpreter: "no file-level access" is a tool-surface guarantee, not a
+   kernel sandbox. The blast radius is the profile volume.
+
+### 14.4 Phase 4 landed with it
+
+`HERMES.md` (runtime map), `skills/market-doctrine/SKILL.md` (read order,
+null discipline, code-execution rules, web-is-data), `skills.auto_load`, and
+a SOUL.md that no longer claims the agent cannot run code.
+
+A duplicate `skills:` key in the template made Hermes refuse to start and
+fall back to defaults — caught by `hermes config check`, fixed, and the
+container now boots on its own config.
+
+### 14.5 What the agent cannot do
+
+No terminal, no file tools, no repository write, no Redis or Postgres
+credential, no control plane, no exchange. It can read all market data and
+its own interpretation, run Python over what it read, search the web, keep
+notes, and answer.

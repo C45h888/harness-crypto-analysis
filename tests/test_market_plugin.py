@@ -66,13 +66,10 @@ class SchemaFileTests(unittest.TestCase):
             self.assertNotIn(".", tool["exposed"])
             self.assertLessEqual(len(tool["exposed"]), 64)
 
-    def test_every_tool_keeps_its_canonical_id_for_the_probe(self):
+    def test_the_tool_keeps_its_canonical_id_for_the_probe(self):
         payload = json.loads(_SCHEMAS.read_text(encoding="utf-8"))
-        self.assertEqual(
-            [t["name"] for t in payload["tools"]],
-            ["market.surface", "market.availability", "market.snapshot",
-             "market.read", "market.history"],
-        )
+        self.assertEqual([t["name"] for t in payload["tools"]], ["ns.read"])
+        self.assertEqual(payload["tools"][0]["exposed"], "ns_read")
 
 
 class RegistrationTests(unittest.TestCase):
@@ -81,16 +78,12 @@ class RegistrationTests(unittest.TestCase):
         self.ctx = _FakeCtx()
         self.module.register(self.ctx)
 
-    def test_registers_five_tools_in_one_toolset(self):
-        self.assertEqual(len(self.ctx.tools), 5)
+    def test_registers_one_tool_in_one_toolset(self):
+        self.assertEqual(len(self.ctx.tools), 1)
         self.assertEqual({t["toolset"] for t in self.ctx.tools}, {"market"})
 
-    def test_exposed_names_are_used_for_registration(self):
-        names = sorted(t["name"] for t in self.ctx.tools)
-        self.assertEqual(names, [
-            "market_availability", "market_history", "market_read",
-            "market_snapshot", "market_surface",
-        ])
+    def test_exposed_name_is_used_for_registration(self):
+        self.assertEqual([t["name"] for t in self.ctx.tools], ["ns_read"])
 
     def test_every_schema_is_an_object_with_parameters(self):
         for tool in self.ctx.tools:
@@ -148,16 +141,16 @@ class HandlerRoundTripTests(unittest.TestCase):
 
     def test_handler_posts_the_canonical_name_and_returns_the_envelope(self):
         module = _load_plugin(self.url)
-        result = module.call_probe("market.read",
+        result = module.call_probe("ns.read",
                                    {"namespace": "substrate.tape",
                                     "symbol": "SOLUSDT"})
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(_ProbeStub.seen["path"], "/tool/market.read")
+        self.assertEqual(_ProbeStub.seen["path"], "/tool/ns.read")
         self.assertEqual(_ProbeStub.seen["body"]["namespace"], "substrate.tape")
 
     def test_dead_probe_is_an_error_envelope_not_an_exception(self):
         module = _load_plugin("http://127.0.0.1:9")
-        envelope = module.call_probe("market.snapshot", {"symbol": "SOLUSDT"})
+        envelope = module.call_probe("ns.read", {"namespace": "runs", "symbol": "SOLUSDT"})
         self.assertEqual(envelope["status"], "error")
         self.assertEqual(set(envelope), {"tool", "status", "reason", "data",
                                          "null_fields", "budget_receipt"})
@@ -169,7 +162,7 @@ class HandlerRoundTripTests(unittest.TestCase):
         module = _load_plugin("http://127.0.0.1:9")
         old = os.environ.pop("MARKET_PROBE_URL", None)
         try:
-            envelope = module.call_probe("market.surface", {})
+            envelope = module.call_probe("ns.read", {"namespace": "__surface__"})
         finally:
             if old is not None:
                 os.environ["MARKET_PROBE_URL"] = old
@@ -189,12 +182,12 @@ class HandlerSignatureTests(unittest.TestCase):
         ctx = _FakeCtx()
         module.register(ctx)
         handler = next(t["handler"] for t in ctx.tools
-                       if t["name"] == "market_snapshot")
+                       if t["name"] == "ns_read")
         result = json.loads(handler({"symbol": "SOLUSDT"}))
         self.assertEqual(result["status"], "error")
         self.assertIn("probe unreachable", result["reason"])
 
     def test_handler_tolerates_no_arguments(self):
         module = _load_plugin("http://127.0.0.1:9")
-        result = json.loads(module._handler("market.surface")())
+        result = json.loads(module._handler("ns.read")())
         self.assertEqual(result["status"], "error")

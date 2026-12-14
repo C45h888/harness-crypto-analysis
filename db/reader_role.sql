@@ -33,7 +33,8 @@ GRANT USAGE ON SCHEMA public TO interpret_ro;
 GRANT SELECT ON
     canonical_output,
     substrate_calculation,
-    microstructure_evidence
+    microstructure_evidence,
+    microstructure_event_tape
 TO interpret_ro;
 
 -- Prove the boundary rather than assume it: the closed tables must be
@@ -43,9 +44,11 @@ BEGIN
     IF has_table_privilege('interpret_ro', 'agent_memory', 'SELECT')
        OR has_table_privilege('interpret_ro', 'governance_ledger', 'SELECT')
        OR has_table_privilege('interpret_ro', 'runtime_telemetry_event', 'SELECT')
-       OR has_table_privilege('interpret_ro', 'microstructure_event_tape', 'SELECT')
     THEN
         RAISE EXCEPTION 'interpret_ro can read a closed table — grants are wrong';
+    END IF;
+    IF NOT has_table_privilege('interpret_ro', 'microstructure_event_tape', 'SELECT') THEN
+        RAISE EXCEPTION 'interpret_ro cannot read the tape — grants are wrong';
     END IF;
 END
 $$;
