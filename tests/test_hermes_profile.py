@@ -229,8 +229,8 @@ class EntrypointContractTests(unittest.TestCase):
                           "POSTGRES_PASSWORD"):
             self.assertNotIn(forbidden, env)
         self.assertEqual(env["MARKET_PROBE_URL"], "http://market-probe:${PROBE_PORT:-8050}")
-        # No gateway in phase 0 — the service must not start one.
-        self.assertNotIn("gateway", " ".join(service.get("command", [])))
+        # The gateway is the interaction surface.
+        self.assertEqual(service.get("command"), ["gateway", "run"])
 
 
 if __name__ == "__main__":

@@ -408,6 +408,8 @@ services:
       # The ONLY way this container reaches data. It holds no Redis or
       # Postgres credential of any kind.
       MARKET_PROBE_URL: http://market-probe:${PROBE_PORT:-8050}
+      # The gateway's platform credential. Absent -> no platform is enabled.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     volumes:
       - hermes_data:/opt/data
     networks:
@@ -416,9 +418,10 @@ services:
     depends_on:
       market-probe:
         condition: service_healthy
-    # Held open so the rendered profile can be inspected with `exec`;
-    # verification itself runs through `docker compose run`.
-    command: ["sleep", "infinity"]
+    # The gateway is the interaction surface: it connects the platform
+    # plugins (Telegram) and serves the agent loop. Headless checks still
+    # work through `docker compose exec hermes hermes -z "…"`.
+    command: ["gateway", "run"]
 
     # Auto-resurrect disabled — see the RESTART_POLICY note on `poller`.
     restart: ${RESTART_POLICY:-no}
