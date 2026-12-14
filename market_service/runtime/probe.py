@@ -267,6 +267,7 @@ async def snapshot_tool(
         price, source = None, None
 
     available = [key for key, row in namespaces.items() if row.get("available")]
+    failed = [key for key, row in namespaces.items() if row.get("error")]
     data = {
         "symbol": sym,
         "venue": ven,
@@ -274,7 +275,17 @@ async def snapshot_tool(
         "live_price": {"value": price, "source": source},
         "namespaces": namespaces,
         "available": available,
+        "failed": failed,
     }
+    # "Empty" and "unreadable" are different answers. A probe that cannot see
+    # the runtime must say so, or the model reports an auth/deployment fault
+    # as a quiet market — the worst failure mode an interpreter can have.
+    if not available and failed and len(failed) == len(namespaces):
+        return _envelope(
+            "market.snapshot", data, segment="ledger", mode="snapshot",
+            status="error",
+            reason="every plane read failed — the probe cannot see the runtime "
+                   "(check the Redis credential and the probe's own logs)")
     return _envelope(
         "market.snapshot", data, segment="ledger", mode="snapshot",
         status="ok" if available else "empty",

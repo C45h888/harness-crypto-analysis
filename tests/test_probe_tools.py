@@ -289,3 +289,27 @@ class ProjectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnreadableRuntimeTests(unittest.TestCase):
+    """'Nothing published' and 'cannot read' must not share an answer."""
+
+    def test_every_plane_failing_is_an_error_not_an_empty_market(self):
+        class Dead:
+            async def read(self, namespace, **_kwargs):
+                raise RuntimeError("invalid username-password pair")
+
+        envelope = run(probe.dispatch("market.snapshot", {"symbol": "SOLUSDT"},
+                                      store=Dead()))
+        assert_envelope(self, envelope)
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("cannot see the runtime", envelope["reason"])
+        self.assertEqual(len(envelope["data"]["failed"]),
+                         len(envelope["data"]["namespaces"]))
+
+    def test_one_failing_plane_is_not_a_dead_probe(self):
+        store = FakeStore(PAYLOADS, fail={"substrate.tape"})
+        envelope = run(probe.dispatch("market.snapshot", {"symbol": "SOLUSDT"},
+                                      store=store))
+        self.assertEqual(envelope["status"], "ok")
+        self.assertEqual(envelope["data"]["failed"], ["substrate.tape"])
