@@ -257,11 +257,25 @@ def postgres_surface() -> dict[str, Any]:
 
 
 def surface() -> dict[str, Any]:
-    """The whole declaration, JSON-safe."""
+    """The declaration as the model receives it, JSON-safe.
+
+    The readable side is enumerated (the model needs the ids it may call);
+    the closed side is grouped by family. Enumerating 58 closed keys costs
+    more of the turn budget than it buys — the exact reason for a specific
+    namespace is returned by ``market.read`` when it is refused.
+    """
+    full = redis_surface()
     return {
         "version": SURFACE_VERSION,
         "sources": {
-            "redis": redis_surface(),
+            "redis": {
+                "readable": full["readable"],
+                "closed_families": [
+                    {"family": family, "reason": reason}
+                    for family, reason in _CLOSED_FAMILIES
+                ],
+                "closed_count": full["counts"]["closed"],
+            },
             "postgres": postgres_surface(),
         },
         "unclassified": validate(),
