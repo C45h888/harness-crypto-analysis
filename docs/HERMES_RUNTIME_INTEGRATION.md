@@ -573,3 +573,88 @@ switch the gate uses.
 No gateway, no Telegram token, no probe, no `market` toolset, no Redis or
 Postgres reachability, no HERMES.md runtime map. Each arrives in its own
 phase with its own gate.
+
+---
+
+## 12. Phase 2 — the probe and the boundary (2026-12-14)
+
+The probe exists, holds the only data credential, and is the only thing the
+agent can reach. This is the phase where the isolation stopped being a
+diagram and became testable.
+
+### 12.1 What was added
+
+| Path | Role |
+|---|---|
+| `market_service/runtime/surface.py` | the declaration (phase 1, already committed) |
+| `market_service/runtime/history.py` | read-only `asyncpg` reader; reads `READER_DATABASE_URL` only |
+| `market_service/runtime/probe.py` | the five tools on the existing envelope; one `dispatch` |
+| `market_service/commands/probe_server.py` | `GET /health`, `GET /surface`, `POST /tool/<name>`; one log line per call |
+| `market_service/commands/probe_cli.py` | the same dispatcher with no socket |
+| `db/reader_role.sql` | role, grants, `default_transaction_read_only`, and a self-asserting boundary check |
+| `docker-redis/redis-entrypoint.sh` | seeds the `interpret` ACL user at boot and self-tests a refused write |
+| `docker-compose.yml` | `market-probe`, `db-reader-init`, `interpret-read` / `toolplane` (both internal) |
+| `tests/test_probe_tools.py` | 25 tests against a fake store — envelopes, refusals, projections |
+
+### 12.2 Live loop (real Redis, real Postgres)
+
+```
+market.surface       ok        readable=22 closed=58 unclassified=[]
+market.availability  ok        present=14  postgres=True
+market.snapshot      ok        14 available, 5 625 chars, not truncated
+market.read          refused   raw.latest → "Unnormalised poller evidence…"
+market.history       ok        3 rows (substrate tape), 2 991 chars
+```
+
+### 12.3 Boundary proof
+
+From **inside the probe container**:
+
+```
+redis   write in-prefix    -> NoPermissionError: no permissions for 'set'
+redis   write out-of-prefix-> NoPermissionError
+redis   KEYS sweep         -> NoPermissionError
+redis   read projection    -> allowed
+pg      canonical_output   -> 13 rows
+pg      agent_memory       -> permission denied
+pg      governance_ledger  -> permission denied
+pg      CREATE TABLE       -> ReadOnlySQLTransactionError
+```
+
+From **inside the agent container**:
+
+```
+probe /health        -> ok, five tools
+redis:6379           -> blocked (gaierror)
+postgres:5432        -> blocked (gaierror)
+calculation:8041     -> blocked (gaierror)
+REDIS_URL / DATABASE_URL / READER_DATABASE_URL / POSTGRES_PASSWORD -> absent
+```
+
+The agent can reach exactly one host: the probe. That is the whole design,
+now verified rather than asserted.
+
+### 12.4 Findings from the loop
+
+1. **A changed Redis entrypoint needs `docker compose build redis`, not a
+   restart.** The ACL user silently did not exist after `up` because the
+   image predated the edit; every probe read then failed auth and the
+   snapshot reported "nothing available" — a plausible market answer hiding
+   a deployment mistake. The boot self-test is what made it visible.
+2. **`market.snapshot` first collapsed at 13 003 chars.** The repo's
+   `TOOLRESULT_INLINE_LIMIT` (8 000) is stricter than the segment roof
+   (16 000), so any payload over 8k is replaced by a preview the model
+   cannot cite. Ten scalars per namespace brings it to 5 625. The envelope
+   now reports `truncated: false` instead of a wall.
+3. **Compose interpolates `$VAR` inside command strings.** The `psql`
+   invocation had to escape runtime shell variables as `$$PGREADER_PASSWORD`
+   or compose replaced them with blanks before the container ever ran.
+4. **`expect`-style failures are worth keeping.** Both the role SQL and the
+   Redis entrypoint assert their own boundary at creation time, so a future
+   grant or ACL edit fails loudly at boot rather than quietly widening the
+   surface.
+
+### 12.5 Still absent (by design)
+
+No plugin, no `market` toolset, no HERMES.md, no gateway. The agent can
+reach the probe's HTTP API but has no tool that calls it yet.

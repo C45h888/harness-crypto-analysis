@@ -189,11 +189,17 @@ class EntrypointContractTests(unittest.TestCase):
         self.assertIn("FROM ${HERMES_IMAGE}", text)
         self.assertIn('ENTRYPOINT ["/opt/market/entrypoint.sh"]', text)
 
-    def test_compose_service_is_isolated_to_egress(self):
+    def test_compose_service_shares_only_the_probe(self):
         compose = yaml.safe_load((_REPO / "docker-compose.yml").read_text())
         service = compose["services"]["hermes"]
-        self.assertEqual(service["networks"], ["egress"])
-        self.assertNotIn("DATABASE_URL", service.get("environment", {}))
+        # One internal edge to the probe, one egress edge to the model/web.
+        # Redis and Postgres are on neither.
+        self.assertEqual(service["networks"], ["toolplane", "egress"])
+        env = service.get("environment", {})
+        for forbidden in ("DATABASE_URL", "REDIS_URL", "READER_DATABASE_URL",
+                          "POSTGRES_PASSWORD"):
+            self.assertNotIn(forbidden, env)
+        self.assertEqual(env["MARKET_PROBE_URL"], "http://market-probe:${PROBE_PORT:-8050}")
         # No gateway in phase 0 — the service must not start one.
         self.assertNotIn("gateway", " ".join(service.get("command", [])))
 

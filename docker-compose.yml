@@ -16,6 +16,9 @@ services:
       REDIS_HYGIENE_URL: "unix:///tmp/redis.sock"
       TELEMETRY_HYGIENE_DRY_RUN: "false"
       REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
+      # Seeds the read-only `interpret` ACL user at boot. Empty = no user,
+      # no probe; every existing service is unaffected either way.
+      REDIS_READER_PASSWORD: ${REDIS_READER_PASSWORD:-}
       REDIS_PRUNE_INTERVAL_S: ${REDIS_PRUNE_INTERVAL_S:-300}
       REDIS_PRUNE_DRY_RUN: ${REDIS_PRUNE_DRY_RUN:-false}
       REDIS_PRUNE_RAW_RETENTION_S: ${REDIS_PRUNE_RAW_RETENTION_S:-14400}
@@ -30,6 +33,9 @@ services:
     mem_limit: ${REDIS_MEM_LIMIT:-1600m}
     volumes:
       - redis_data:/data
+    # Dual-homed: the runtime keeps the default network, the probe reaches
+    # it over `interpret-read` (internal, no egress).
+    networks: [default, interpret-read]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -52,6 +58,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init:/docker-entrypoint-initdb.d:ro
+    # Dual-homed: the runtime keeps the default network, the probe reaches
+    # it over `interpret-read` (internal, no egress).
+    networks: [default, interpret-read]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
@@ -77,6 +86,29 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    restart: "no"
+
+  # One-shot: create/refresh the read-only role the probe reads Postgres with.
+  # Runs on an EXISTING volume too (db/init only runs at initdb), so it is the
+  # supported way to converge the grants. Idempotent; safe on every `up`.
+  db-reader-init:
+    image: postgres:16-alpine
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGREADER_PASSWORD: ${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}
+      PGUSER: ${POSTGRES_USER:-marketflow}
+      PGDATABASE: ${POSTGRES_DB:-marketflow}
+      PGHOST: postgres
+    volumes:
+      - ./db/reader_role.sql:/reader_role.sql:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'psql -v ON_ERROR_STOP=1 -v pw="$$PGREADER_PASSWORD" -v db="$$PGDATABASE" -f /reader_role.sql'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
     restart: "no"
 
   # 5-second raw-evidence firehose. Fetches Binance data and appends
@@ -307,6 +339,44 @@ services:
 
     restart: ${RESTART_POLICY:-no}
 
+  # MARKET PROBE — the ONLY process holding data credentials.
+  #
+  # Serves the five declared tools over HTTP to the runtime shell. It sits on
+  # `interpret-read` (redis + postgres, internal) and `toolplane` (the agent,
+  # internal): it can reach the data, the agent cannot, and neither can reach
+  # the internet from here.
+  market-probe:
+    build: .
+    image: crypto-ai-anal-probe:latest
+    user: "marketflow"
+    command: ["python", "-m", "market_service.commands.probe_server"]
+    cpus: ${PROBE_CPUS:-0.5}
+    mem_limit: ${PROBE_MEM_LIMIT:-512m}
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REDIS_URL: redis://interpret:${REDIS_READER_PASSWORD:?Set REDIS_READER_PASSWORD in .env}@redis:6379/0
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
+      REDIS_STREAM_MAXLEN: ${REDIS_STREAM_MAXLEN:-1200}
+      READER_DATABASE_URL: postgresql://interpret_ro:${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-marketflow}
+      PROBE_PORT: ${PROBE_PORT:-8050}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks: [interpret-read, toolplane]
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      db-reader-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8050/health',timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: ${RESTART_POLICY:-no}
+
   # HERMES RUNTIME SHELL — the interpretation instance (phase 0).
   #
   # No gateway, no market tools yet: this service exists to prove the base
@@ -335,10 +405,17 @@ services:
       HERMES_PROVIDER: ${HERMES_PROVIDER:-minimax}
       # Same credential the runtime already uses — no new vendor.
       MINIMAX_API_KEY: ${NOOA_API_KEY:-}
+      # The ONLY way this container reaches data. It holds no Redis or
+      # Postgres credential of any kind.
+      MARKET_PROBE_URL: http://market-probe:${PROBE_PORT:-8050}
     volumes:
       - hermes_data:/opt/data
     networks:
+      - toolplane
       - egress
+    depends_on:
+      market-probe:
+        condition: service_healthy
     # Held open so the rendered profile can be inspected with `exec`;
     # verification itself runs through `docker compose run`.
     command: ["sleep", "infinity"]
@@ -347,10 +424,15 @@ services:
     restart: ${RESTART_POLICY:-no}
 
 networks:
-  # The only network this instance will ever use for egress. Kept separate
-  # from the default bridge so the shell shares no subnet with the data plane.
+  # The only network the shell uses for egress: model, Telegram, web.
   egress:
     driver: bridge
+  # Data plane: redis + postgres + the probe. Internal — no egress.
+  interpret-read:
+    internal: true
+  # The single edge between the agent and the data: the probe. Internal.
+  toolplane:
+    internal: true
 
 volumes:
   postgres_data:

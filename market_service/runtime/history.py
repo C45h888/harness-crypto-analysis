@@ -1,0 +1,170 @@
+"""Read-only Postgres history for the interpretation probe.
+
+Three declared series, three queries, one credential. This module is the
+ONLY place that reads Postgres on the agent's behalf, and it reads
+``READER_DATABASE_URL`` — never ``DATABASE_URL`` — so a container that holds
+the reader credential cannot accidentally inherit the writer's.
+
+The role behind that URL is granted SELECT on the three tables and nothing
+else, with ``default_transaction_read_only = on`` (``db/reader_role.sql``).
+Row caps are enforced here as well: the envelope is a budget, and a series
+is a window into a ledger, not a download.
+
+``asyncpg`` is imported lazily so this module stays importable in a test
+environment without a database driver.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+READER_URL_ENV = "READER_DATABASE_URL"
+
+MAX_ROWS = 50
+DEFAULT_ROWS = 10
+
+_RUNS_SQL = """
+    SELECT run_id, symbol, venue, generated_at, completed_at, status,
+           terminal, window_minutes, interval_seconds, input_hash,
+           model_version, task, hypothesis_verdict
+      FROM canonical_output
+     WHERE symbol = $1
+       AND ($2::text IS NULL OR venue = $2)
+     ORDER BY generated_at DESC
+     LIMIT $3
+"""
+
+_SUBSTRATE_SQL = """
+    SELECT id, symbol, substrate, status, observed_at, computed_at,
+           trigger, freshness, missing_inputs, payload, schema_version,
+           created_at
+      FROM substrate_calculation
+     WHERE symbol = $1 AND substrate = $2
+     ORDER BY computed_at DESC
+     LIMIT $3
+"""
+
+_EVIDENCE_SQL = """
+    SELECT symbol, venue, evidence_id, generated_at_ms, interval_seconds,
+           window_start_ms, window_end_ms, depth_estimator, input_hash,
+           model_version, block_average_depth, coverage, status,
+           price_impact_fit, sensitivity_fit, depth_scaling_fit
+      FROM microstructure_evidence
+     WHERE symbol = $1 AND venue = $2
+     ORDER BY window_end_ms DESC
+     LIMIT $3
+"""
+
+_JSON_COLUMNS = frozenset({
+    "coverage", "price_impact_fit", "sensitivity_fit", "depth_scaling_fit",
+    "payload", "trigger", "freshness", "missing_inputs",
+})
+_TIME_COLUMNS = frozenset({
+    "generated_at", "completed_at", "observed_at", "computed_at", "created_at",
+})
+
+
+class HistoryUnavailable(Exception):
+    """No reader credential, or the driver is missing."""
+
+
+def reader_url() -> str:
+    """The reader-only DSN. Never falls back to the writer's URL."""
+    url = (os.environ.get(READER_URL_ENV) or "").strip()
+    if not url:
+        raise HistoryUnavailable(
+            f"{READER_URL_ENV} is not set — durable history is unavailable. "
+            "The probe reads only this variable; it never uses DATABASE_URL."
+        )
+    return url
+
+
+def clamp_limit(limit: Any, default: int = DEFAULT_ROWS) -> int:
+    try:
+        value = int(limit)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, MAX_ROWS))
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                return json.loads(stripped)
+            except (ValueError, json.JSONDecodeError):
+                return value
+    return value
+
+
+def _normalise_row(row: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in dict(row).items():
+        if key in _JSON_COLUMNS:
+            value = _decode(value)
+        elif key in _TIME_COLUMNS and hasattr(value, "isoformat"):
+            value = value.isoformat()
+        out[key] = value
+    return out
+
+
+async def fetch(
+    series: str,
+    symbol: str,
+    *,
+    venue: str = "futures",
+    substrate: str | None = None,
+    limit: Any = DEFAULT_ROWS,
+    url: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read one declared series, newest first, row-capped.
+
+    Raises :class:`HistoryUnavailable` when there is no credential and
+    ``ValueError`` for a series or a missing required argument — the probe
+    turns both into an envelope, it does not let them escape.
+    """
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        raise ValueError("symbol is required")
+
+    rows = clamp_limit(limit)
+    dsn = url or reader_url()
+
+    if series == "runs":
+        sql, args = _RUNS_SQL, (sym, venue or None, rows)
+    elif series == "substrate":
+        name = (substrate or "").strip().lower()
+        if not name:
+            raise ValueError("series=substrate requires the `substrate` name")
+        sql, args = _SUBSTRATE_SQL, (sym, name, rows)
+    elif series == "evidence":
+        sql, args = _EVIDENCE_SQL, (sym, venue or "futures", rows)
+    else:
+        raise ValueError(f"unknown series {series!r}")
+
+    try:
+        import asyncpg
+    except ImportError as exc:  # pragma: no cover - the runtime image has it
+        raise HistoryUnavailable("asyncpg is not installed in this environment") from exc
+
+    conn = await asyncpg.connect(dsn, timeout=5)
+    try:
+        records = await conn.fetch(sql, *args)
+    finally:
+        await conn.close()
+
+    return [_normalise_row(record) for record in records]
+
+
+__all__ = [
+    "DEFAULT_ROWS",
+    "HistoryUnavailable",
+    "MAX_ROWS",
+    "READER_URL_ENV",
+    "clamp_limit",
+    "fetch",
+    "reader_url",
+]

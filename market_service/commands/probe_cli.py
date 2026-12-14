@@ -1,0 +1,76 @@
+"""Direct front door for the interpretation probe.
+
+Same functions as the HTTP server, with no socket in between — for tests and
+for an operator who wants one envelope on stdout while debugging.
+
+    python -m market_service.commands.probe_cli surface
+    python -m market_service.commands.probe_cli availability --symbol SOLUSDT
+    python -m market_service.commands.probe_cli snapshot --symbol SOLUSDT
+    python -m market_service.commands.probe_cli read --namespace substrate.tape \
+        --symbol SOLUSDT
+    python -m market_service.commands.probe_cli history --series runs \
+        --symbol SOLUSDT --limit 5
+
+Exit codes: 0 ok/empty, 1 error, 2 refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+
+from market_service.runtime import probe
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Read-only probe: the runtime's declared read surface.",
+    )
+    parser.add_argument("tool", nargs="?", choices=(*probe.TOOL_NAMES, "list"),
+                        help="tool to run, or `list` for the names")
+    parser.add_argument("--symbol", default=None)
+    parser.add_argument("--venue", default=None)
+    parser.add_argument("--namespace", default=None,
+                        help="market.read: a namespace id from market.surface")
+    parser.add_argument("--series", default=None,
+                        help="market.history: runs | substrate | evidence")
+    parser.add_argument("--substrate", default=None,
+                        help="market.history --series substrate: the worker name")
+    parser.add_argument("--count", type=int, default=None,
+                        help="market.read: stream entries (default 3, max 20)")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="market.history: rows (default 10, max 50)")
+    return parser
+
+
+def _params(args: argparse.Namespace) -> dict[str, object]:
+    params: dict[str, object] = {}
+    for key in ("symbol", "venue", "namespace", "series", "substrate",
+                "count", "limit"):
+        value = getattr(args, key, None)
+        if value is not None:
+            params[key] = value
+    return params
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.tool in (None, "list"):
+        print(json.dumps({"tools": list(probe.TOOL_NAMES)}, indent=2))
+        return 0
+
+    envelope = asyncio.run(probe.dispatch(args.tool, _params(args)))
+    print(json.dumps(envelope, indent=2, default=str))
+
+    status = envelope.get("status")
+    if status == "refused":
+        return 2
+    return 0 if status in ("ok", "empty") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

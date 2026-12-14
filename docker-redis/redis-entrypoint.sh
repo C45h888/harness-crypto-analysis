@@ -36,6 +36,37 @@ for i in $(seq 1 60); do
   sleep 0.5
 done
 
+
+# ---------------------------------------------------------------------------
+# Read-only ACL user for the interpretation probe.
+#
+# Created at boot so the password lives in the environment, never in a file
+# on disk. The default user is untouched: every existing service keeps its
+# current REDIS_URL, and this is a second door with fewer permissions, not a
+# lock on the first one (see docs/HERMES_RUNTIME_INTEGRATION.md §6.2).
+# ---------------------------------------------------------------------------
+if [ -n "${REDIS_READER_PASSWORD:-}" ]; then
+  PREFIX="${REDIS_KEY_PREFIX:-marketflow}"
+  if redis-cli -s /tmp/redis.sock ACL SETUSER interpret on \
+       ">${REDIS_READER_PASSWORD}" "~${PREFIX}:*" "&*" \
+       "+@read" "-@dangerous" "+ping" >/dev/null 2>&1; then
+    echo "acl: interpret user ready (read-only, ${PREFIX}:*)"
+  else
+    echo "acl: FAILED to seed the interpret user" >&2
+  fi
+
+  # Self-test: a write on an in-scope key must be refused.
+  ACL_OUT=$(redis-cli -s /tmp/redis.sock --user interpret \
+              --pass "${REDIS_READER_PASSWORD}" --no-auth-warning \
+              SET "${PREFIX}:acl:probe" 1 2>&1 || true)
+  case "$ACL_OUT" in
+    *NOPERM*|*denied*|*"no permissions"*)
+      echo "acl: write correctly refused for interpret" ;;
+    *)
+      echo "acl: WARNING interpret write was not refused (${ACL_OUT})" >&2 ;;
+  esac
+fi
+
 # Start the cleaner in the background.
 python3 /usr/local/bin/telemetry_hygiene_local.py \
   >/proc/1/fd/2 2>&1 &
