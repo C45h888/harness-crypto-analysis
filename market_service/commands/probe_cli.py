@@ -28,8 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Read-only probe: the runtime's declared read surface.",
     )
-    parser.add_argument("tool", nargs="?", choices=(*probe.TOOL_NAMES, "list"),
-                        help="tool to run, or `list` for the names")
+    short = tuple(name.split(".", 1)[1] for name in probe.TOOL_NAMES)
+    parser.add_argument("tool", nargs="?",
+                        choices=(*probe.TOOL_NAMES, *short, "list"),
+                        help="tool to run (canonical `market.read` or short "
+                             "`read`), or `list` for the names")
     parser.add_argument("--symbol", default=None)
     parser.add_argument("--venue", default=None)
     parser.add_argument("--namespace", default=None,
@@ -63,7 +66,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"tools": list(probe.TOOL_NAMES)}, indent=2))
         return 0
 
-    envelope = asyncio.run(probe.dispatch(args.tool, _params(args)))
+    tool = args.tool if "." in args.tool else f"market.{args.tool}"
+    envelope = asyncio.run(probe.dispatch(tool, _params(args)))
     print(json.dumps(envelope, indent=2, default=str))
 
     status = envelope.get("status")

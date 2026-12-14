@@ -313,3 +313,25 @@ class UnreadableRuntimeTests(unittest.TestCase):
                                       store=store))
         self.assertEqual(envelope["status"], "ok")
         self.assertEqual(envelope["data"]["failed"], ["substrate.tape"])
+
+
+class CliAliasTests(unittest.TestCase):
+    """The operator CLI accepts the short form of a tool name."""
+
+    def test_short_alias_parses(self):
+        from market_service.commands import probe_cli
+
+        args = probe_cli.build_parser().parse_args(
+            ["history", "--series", "runs", "--symbol", "SOLUSDT"])
+        self.assertEqual(args.tool, "history")
+
+    def test_canonical_name_still_parses(self):
+        from market_service.commands import probe_cli
+
+        args = probe_cli.build_parser().parse_args(["market.history"])
+        self.assertEqual(args.tool, "market.history")
+
+    def test_list_is_a_command(self):
+        from market_service.commands import probe_cli
+
+        self.assertEqual(probe_cli.main(["list"]), 0)
