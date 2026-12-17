@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import unittest
 
-from market_service.nooa_harness.pipeline import (
+from market_service.calculations.composition import (
     GROUP_MAP,
     _ANALYSIS_CALC_DEPS,
     _CALC_SECTION_DEPS,

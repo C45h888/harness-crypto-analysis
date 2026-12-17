@@ -20,16 +20,15 @@ import asyncio
 import unittest
 from typing import Any
 
-from market_service.calculations.orderbook import find_keystone
-from market_service.nooa_harness import pipeline as P
-from market_service.nooa_harness.pipeline import (
+from market_service.calculations.composition import (
     _adapt_oi,
     _adapt_wall_migration,
     _enrich_fut_keystone,
-    _merge_derivatives,
-    read_raw_window,
     run_calculations,
 )
+from market_service.calculations.substrates.density import find_keystone
+from market_service.runtime.derivatives import _merge_derivatives
+from market_service.runtime.raw_window import build_raw_window as read_raw_window
 
 
 def _book(price: float = 100.0, n: int = 5) -> dict[str, Any]:

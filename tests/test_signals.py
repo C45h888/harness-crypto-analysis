@@ -1,7 +1,7 @@
 import unittest
 
-from market_service.calculations.flow import bucketed_cvd, summarize
-from market_service.calculations.signals import deterministic_signals
+from market_service.calculations.substrates.signals import deterministic_signals
+from market_service.calculations.substrates.tape import bucketed_cvd, summarize
 
 
 def snapshot(**overrides):

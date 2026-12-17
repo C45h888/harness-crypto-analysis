@@ -35,12 +35,6 @@ _BANNED_TARGETS = (
     "market_service.clients",
     "market_service.nooa_harness",
     "market_service.calculations.composition",
-    "market_service.calculations.flow",
-    "market_service.calculations.orderbook",
-    "market_service.calculations.technical",
-    "market_service.calculations.volume_profile",
-    "market_service.calculations.delta",
-    "market_service.calculations.signals",
     "binance",
 )
 

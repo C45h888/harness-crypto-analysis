@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import unittest
 
-from market_service.calculations.orderbook import keystone_cycle_migration
+from market_service.calculations.substrates.migration import keystone_cycle_migration
 
 
 class KeystoneCycleMigrationTests(unittest.TestCase):

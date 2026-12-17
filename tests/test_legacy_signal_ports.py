@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import unittest
 
-from market_service.calculations.orderbook import (
-    ask_wall_ladder,
-    keystone_bid_stack,
+from market_service.calculations.substrates.density import (
     keystone_trade_intensity,
 )
-from market_service.calculations.technical import (
+from market_service.calculations.substrates.ladders import (
+    ask_wall_ladder,
+    keystone_bid_stack,
+)
+from market_service.calculations.substrates.large_print import (
     seller_aggression_classify,
     tiered_large_flow,
 )

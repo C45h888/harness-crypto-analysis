@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from market_service.calculations.delta import (
+from market_service.calculations.substrates.delta import (
     delta_state,
     delta_variable,
     flow_alignment,
@@ -175,21 +175,21 @@ if __name__ == "__main__":
 
 class DerivativeFreshnessTests(unittest.TestCase):
     def test_none_is_stale(self):
-        from market_service.nooa_harness.pipeline import _is_deriv_fresh
+        from market_service.runtime.derivatives import _is_deriv_fresh
         self.assertFalse(_is_deriv_fresh(None, 1000, 500))
 
     def test_missing_observed_at_is_stale(self):
-        from market_service.nooa_harness.pipeline import _is_deriv_fresh
+        from market_service.runtime.derivatives import _is_deriv_fresh
         self.assertFalse(_is_deriv_fresh({}, 1000, 500))
 
     def test_future_ts_is_stale(self):
-        from market_service.nooa_harness.pipeline import _is_deriv_fresh
+        from market_service.runtime.derivatives import _is_deriv_fresh
         self.assertFalse(_is_deriv_fresh({"observed_at_ms": 2000}, 1000, 500))
 
     def test_within_window_is_fresh(self):
-        from market_service.nooa_harness.pipeline import _is_deriv_fresh
+        from market_service.runtime.derivatives import _is_deriv_fresh
         self.assertTrue(_is_deriv_fresh({"observed_at_ms": 1000}, 1200, 500))
 
     def test_beyond_window_is_stale(self):
-        from market_service.nooa_harness.pipeline import _is_deriv_fresh
+        from market_service.runtime.derivatives import _is_deriv_fresh
         self.assertFalse(_is_deriv_fresh({"observed_at_ms": 1000}, 2000, 500))
