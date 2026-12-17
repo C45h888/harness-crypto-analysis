@@ -28,19 +28,21 @@ SEGMENTS: dict[str, dict] = {
     "micro": {
         "planes": ("redis",),
         "modes": ("compact", "full"),
-        "tools": ("micro.status", "micro.events", "micro.ofi", "micro.evidence", "micro.fit_beta"),
+        "tools": ("ns.read", "micro.fit_beta"),
         "description": "isolated microstructure capture health + tape (via ns.read namespaces)",
     },
     "inference": {
         "planes": ("redis", "postgres"),
         "modes": ("snapshot",),
-        "tools": ("inference.trigger",),
+        # Operator-triggered via `market inference run` — no agent tool invokes it.
+        "tools": (),
         "description": "task-directed one-shot cycle — the ONLY write path",
     },
     "control": {
         "planes": ("redis",),
         "modes": ("compact",),
-        "tools": ("poller-symbols", "poller-status"),
+        # Poller control moved to the operator CLI (`market poller set/status`).
+        "tools": (),
         "description": "poller symbol selection (Redis control keys, no compute)",
     },
 }

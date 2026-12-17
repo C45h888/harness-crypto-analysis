@@ -24,17 +24,7 @@ READER_URL_ENV = "READER_DATABASE_URL"
 
 MAX_ROWS = 50
 DEFAULT_ROWS = 10
-
-_RUNS_SQL = """
-    SELECT run_id, symbol, venue, generated_at, completed_at, status,
-           terminal, window_minutes, interval_seconds, input_hash,
-           model_version, task, hypothesis_verdict
-      FROM canonical_output
-     WHERE symbol = $1
-       AND ($2::text IS NULL OR venue = $2)
-     ORDER BY generated_at DESC
-     LIMIT $3
-"""
+MAX_OFFSET = 10_000
 
 _SUBSTRATE_SQL = """
     SELECT id, symbol, substrate, status, observed_at, computed_at,
@@ -43,7 +33,7 @@ _SUBSTRATE_SQL = """
       FROM substrate_calculation
      WHERE symbol = $1 AND substrate = $2
      ORDER BY computed_at DESC
-     LIMIT $3
+     LIMIT $3 OFFSET $4
 """
 
 _EVIDENCE_SQL = """
@@ -54,7 +44,7 @@ _EVIDENCE_SQL = """
       FROM microstructure_evidence
      WHERE symbol = $1 AND venue = $2
      ORDER BY window_end_ms DESC
-     LIMIT $3
+     LIMIT $3 OFFSET $4
 """
 
 _TAPE_SQL = """
@@ -63,7 +53,25 @@ _TAPE_SQL = """
       FROM microstructure_event_tape
      WHERE symbol = $1 AND venue = $2
      ORDER BY exchange_ts_ms DESC
-     LIMIT $3
+     LIMIT $3 OFFSET $4
+"""
+
+_SUBSTRATE_COUNT_SQL = """
+    SELECT COUNT(*)
+      FROM substrate_calculation
+     WHERE symbol = $1 AND substrate = $2
+"""
+
+_EVIDENCE_COUNT_SQL = """
+    SELECT COUNT(*)
+      FROM microstructure_evidence
+     WHERE symbol = $1 AND venue = $2
+"""
+
+_TAPE_COUNT_SQL = """
+    SELECT COUNT(*)
+      FROM microstructure_event_tape
+     WHERE symbol = $1 AND venue = $2
 """
 
 _JSON_COLUMNS = frozenset({
@@ -99,6 +107,14 @@ def clamp_limit(limit: Any, default: int = DEFAULT_ROWS) -> int:
     return max(1, min(value, MAX_ROWS))
 
 
+def clamp_offset(offset: Any, default: int = 0) -> int:
+    try:
+        value = int(offset)
+    except (TypeError, ValueError):
+        value = default
+    return max(0, min(value, MAX_OFFSET))
+
+
 def _decode(value: Any) -> Any:
     if isinstance(value, str):
         stripped = value.strip()
@@ -128,6 +144,7 @@ async def fetch(
     venue: str = "futures",
     substrate: str | None = None,
     limit: Any = DEFAULT_ROWS,
+    offset: Any = 0,
     url: str | None = None,
 ) -> list[dict[str, Any]]:
     """Read one declared series, newest first, row-capped.
@@ -141,19 +158,18 @@ async def fetch(
         raise ValueError("symbol is required")
 
     rows = clamp_limit(limit)
+    skip = clamp_offset(offset)
     dsn = url or reader_url()
 
-    if series == "runs":
-        sql, args = _RUNS_SQL, (sym, venue or None, rows)
-    elif series == "substrate":
+    if series == "substrate":
         name = (substrate or "").strip().lower()
         if not name:
             raise ValueError("series=substrate requires the `substrate` name")
-        sql, args = _SUBSTRATE_SQL, (sym, name, rows)
+        sql, args = _SUBSTRATE_SQL, (sym, name, rows, skip)
     elif series == "evidence":
-        sql, args = _EVIDENCE_SQL, (sym, venue or "futures", rows)
+        sql, args = _EVIDENCE_SQL, (sym, venue or "futures", rows, skip)
     elif series == "tape":
-        sql, args = _TAPE_SQL, (sym, venue or "futures", rows)
+        sql, args = _TAPE_SQL, (sym, venue or "futures", rows, skip)
     else:
         raise ValueError(f"unknown series {series!r}")
 
@@ -171,12 +187,59 @@ async def fetch(
     return [_normalise_row(record) for record in records]
 
 
+async def count(
+    series: str,
+    symbol: str,
+    *,
+    venue: str = "futures",
+    substrate: str | None = None,
+    url: str | None = None,
+) -> int:
+    """Exact row count for one declared series and identity.
+
+    Used by deep manifests to report a real length instead of mistaking a
+    fetched page for the whole series. Same read-only credential and
+    validation rules as :func:`fetch`.
+    """
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        raise ValueError("symbol is required")
+
+    dsn = url or reader_url()
+    if series == "substrate":
+        name = (substrate or "").strip().lower()
+        if not name:
+            raise ValueError("series=substrate requires the `substrate` name")
+        sql, args = _SUBSTRATE_COUNT_SQL, (sym, name)
+    elif series == "evidence":
+        sql, args = _EVIDENCE_COUNT_SQL, (sym, venue or "futures")
+    elif series == "tape":
+        sql, args = _TAPE_COUNT_SQL, (sym, venue or "futures")
+    else:
+        raise ValueError(f"unknown series {series!r}")
+
+    try:
+        import asyncpg
+    except ImportError as exc:  # pragma: no cover - the runtime image has it
+        raise HistoryUnavailable("asyncpg is not installed in this environment") from exc
+
+    conn = await asyncpg.connect(dsn, timeout=5)
+    try:
+        value = await conn.fetchval(sql, *args)
+    finally:
+        await conn.close()
+    return int(value or 0)
+
+
 __all__ = [
     "DEFAULT_ROWS",
     "HistoryUnavailable",
+    "MAX_OFFSET",
     "MAX_ROWS",
     "READER_URL_ENV",
     "clamp_limit",
+    "clamp_offset",
+    "count",
     "fetch",
     "reader_url",
 ]

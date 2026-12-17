@@ -30,23 +30,28 @@ __all__ = [
     "read_substrate_latest",
     "read_substrate_snapshot",
     "read_surface_inventory",
+    "read_surface_tools",
 ]
 
 
-# The agent-facing read surface map: which tool reads which plane. Rendered
-# into empty-read responses so an empty read always redirects the agent to a
-# surface that DOES hold data instead of leaving it re-calling the same wall.
-READ_SURFACE_TOOLS: dict[str, str] = {
-    "market.read": "live venue-scoped projections (microstructure + derivatives + substrate), each with age_ms",
-    "market.derivatives": "derivatives/OI state for the symbol",
-    "market.keystone_history": "cross-cycle keystone migration ledger (Redis stream)",
-    "market.wall_history": "cross-cycle seller-wall ledger (Redis stream)",
-    "micro.capture_status": "capture worker state + sequence gaps",
-    "micro.events": "raw tape events (bounded)",
-    "micro.ofi_intervals": "interval-attached OFI series (bounded)",
-    "micro.evidence": "price-impact / depth-scaling fit evidence",
-    "substrate.read": "substrate worker inventory + freshness (age_ms)",
-}
+def read_surface_tools() -> dict[str, str]:
+    """The agent-facing read tools that actually exist, derived from the declaration.
+
+    Rendered into empty-read responses so an empty read always redirects the
+    agent to a surface that DOES hold data instead of leaving it re-calling the
+    same wall. Derived from :func:`market_service.runtime.surface.tool_schemas`
+    (the one declaration) — never hand-maintained: a hand-kept map drifted once
+    already and advertised five tool names that were implemented nowhere plus
+    one (``substrate.read``) that is no longer a registered agent tool.
+    """
+    from market_service.runtime.surface import tool_schemas
+
+    tools: dict[str, str] = {}
+    for schema in tool_schemas():
+        description = (schema.get("description") or "").strip()
+        first = description.split(". ", 1)[0].rstrip(".")
+        tools[schema["name"]] = first or description
+    return tools
 
 
 async def read_surface_inventory(store: Any, symbol: str) -> dict[str, Any]:
@@ -104,7 +109,7 @@ async def read_surface_inventory(store: Any, symbol: str) -> dict[str, Any]:
         "symbol": sym,
         "surfaces": rows,
         "available_surfaces": [r["surface"] for r in rows if r.get("present")],
-        "read_tools": dict(READ_SURFACE_TOOLS),
+        "read_tools": read_surface_tools(),
     }
 
 

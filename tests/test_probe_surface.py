@@ -4,10 +4,14 @@ The declaration is the only thing standing between "the agent may read this"
 and "the agent guesses at key names". These tests pin it to the store's own
 ``NAMESPACES`` table and to the tables the migrations leave behind.
 
-Policy under test (v2): the agent reads ALL market data and the
-interpretation — raw evidence, the microstructure planes, the inference
-cycle's own conclusions. What stays closed is what is not market evidence:
-governance, telemetry, another agent's memory, poller control, heartbeats.
+Policy under test (v9): the model-facing tool is market.read (one required
+namespace, view/manifest/full only); the runtime probe keeps its internal ns.read
+reader and tooling-only raw route. The agent reads ALL market data and evidence — raw
+evidence, the microstructure planes, and the durable series
+substrate/evidence/tape. What stays closed is what is not market evidence or
+belongs to the OOAgent: inference.* and canonical_output (including the
+retired runs series), governance, telemetry, another agent's memory, poller
+control, heartbeats.
 """
 
 from __future__ import annotations
@@ -97,8 +101,13 @@ class DeclarationShapeTests(unittest.TestCase):
         self.assertFalse(readable & closed)
 
     def test_the_agent_sees_the_great_majority_of_the_store(self):
-        self.assertGreater(len(surface.readable_redis_ids()), 40)
-        self.assertLess(len(surface.closed_redis_namespaces()), 35)
+        readable = len(surface.readable_redis_ids())
+        closed = len(surface.closed_redis_namespaces())
+        self.assertGreater(readable, 40)
+        # Every worker contributes a closed heartbeat marker, so the absolute
+        # closed count grows with the plane. The guard is the ratio: the agent
+        # must still see the majority of the store.
+        self.assertGreater(readable, closed)
 
 
 class RefusalTests(unittest.TestCase):
@@ -136,6 +145,12 @@ class PostgresClassificationTests(unittest.TestCase):
         self.assertIn("canonical_output",
                       [table for table, _ in surface.CLOSED_POSTGRES])
         self.assertNotIn("runs", surface.POSTGRES_SERIES)
+        self.assertEqual(
+            surface.closed_series_reason("runs"),
+            dict(surface.CLOSED_POSTGRES)["canonical_output"])
+        self.assertEqual(
+            surface.closed_series_reason("canonical_output"),
+            dict(surface.CLOSED_POSTGRES)["canonical_output"])
 
     def test_every_closed_table_has_a_reason(self):
         for table, reason in surface.CLOSED_POSTGRES:
@@ -143,21 +158,49 @@ class PostgresClassificationTests(unittest.TestCase):
 
 
 class ToolContractTests(unittest.TestCase):
-    def test_one_tool_named_ns_read(self):
+    def test_one_model_tool_named_market_read(self):
         tools = surface.tool_schemas()
-        self.assertEqual([t["name"] for t in tools], ["ns.read"])
-        self.assertEqual(tools[0]["exposed"], "ns_read")
+        self.assertEqual([t["name"] for t in tools], ["market.read"])
+        self.assertEqual(tools[0]["exposed"], "market_read")
         self.assertRegex(tools[0]["exposed"], _EXPOSED)
 
     def test_namespace_enum_is_the_whole_readable_surface(self):
         tool = surface.tool_schemas()[0]
         enum = set(tool["parameters"]["properties"]["namespace"]["enum"])
         expected = set(surface.readable_redis_ids()) | set(surface.POSTGRES_SERIES)
-        self.assertTrue(expected <= enum)
-        self.assertIn("__surface__", enum)
+        self.assertEqual(expected, enum)
+        self.assertNotIn("__surface__", enum)
+        for closed in ("runs", "inference.latest", "inference.stream"):
+            self.assertNotIn(closed, enum)
+
+    def test_tool_description_covers_namespace_reads_not_removed_reports(self):
+        description = surface.tool_schemas()[0]["description"]
+        self.assertIn("namespace", description)
+        self.assertIn("Pass `namespace`", description)
+        self.assertNotIn("gold", description.lower())
+        self.assertNotIn('mode="report"', description)
+        self.assertNotIn("data.report", description)
+        self.assertNotIn("runs", description)
+        self.assertNotIn("__surface__", description)
+        self.assertIn("data.projection", description)
 
     def test_schema_is_json_safe(self):
         json.dumps(surface.tool_schemas())
+
+    def test_schema_declares_deep_read_parameters(self):
+        tool = surface.tool_schemas()[0]
+        props = tool["parameters"]["properties"]
+        self.assertIn("path", props)
+        self.assertIn("offset", props)
+        self.assertEqual(props["mode"]["enum"],
+                         ["view", "manifest", "full"])
+        self.assertEqual(tool["parameters"]["required"], ["namespace"])
+        self.assertIn("view (default)", props["mode"]["description"])
+        self.assertIn("withheld_arrays", tool["description"])
+        self.assertIn("truncated_values", tool["description"])
+        self.assertIn("capped", tool["description"])
+        self.assertIn("length_known", tool["description"])
+        self.assertIn("manifest", tool["description"])
 
 
 class PromptRenderingTests(unittest.TestCase):
@@ -173,6 +216,7 @@ class PromptRenderingTests(unittest.TestCase):
         text = surface.prompt_section()
         self.assertIn("CLOSED", text)
         self.assertIn("governance.*", text)
+        self.assertNotIn("__surface__", text)
 
     def test_prompt_respects_the_char_cap(self):
         for cap in (600, 1200, 4000):
@@ -187,9 +231,56 @@ class ManifestTests(unittest.TestCase):
 
     def test_describe_reports_the_tool_name(self):
         described = surface.describe()
-        self.assertEqual(described["tools"], ["ns.read"])
+        self.assertEqual(described["tools"], ["market.read"])
         self.assertEqual(described["unclassified"], [])
+
+    def test_surface_version_reflects_the_contract_revision(self):
+        self.assertEqual(surface.SURFACE_VERSION, 9)
+        self.assertEqual(surface.surface()["version"], 9)
+        self.assertEqual(surface.describe()["version"], 9)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdvertisedToolTests(unittest.TestCase):
+    """An advertised read tool must be a tool that exists (no phantoms)."""
+
+    def test_read_surface_tools_are_the_declared_tools(self):
+        from market_service.runtime import read_paths
+
+        declared = {schema["name"] for schema in surface.tool_schemas()}
+        self.assertEqual(set(read_paths.read_surface_tools()), declared)
+
+    def test_every_advertised_name_is_not_a_phantom(self):
+        from market_service.runtime import read_paths
+
+        tools = read_paths.read_surface_tools()
+        self.assertIn("market.read", tools)
+        # Names that were advertised but implemented nowhere must never return.
+        for phantom in (
+            "market.derivatives",
+            "market.keystone_history",
+            "market.wall_history",
+            "micro.capture_status",
+            "micro.ofi_intervals",
+            "substrate.read",
+        ):
+            self.assertNotIn(phantom, tools)
+
+    def test_inventory_read_tools_are_derived_from_the_declaration(self):
+        import asyncio
+
+        from market_service.runtime import read_paths
+
+        class _EmptyStore:
+            venue = "futures"
+
+            async def read(self, *args, **kwargs):
+                return None
+
+        inventory = asyncio.run(
+            read_paths.read_surface_inventory(_EmptyStore(), "SOLUSDT"))
+        declared = {schema["name"] for schema in surface.tool_schemas()}
+        self.assertEqual(set(inventory["read_tools"]), declared)

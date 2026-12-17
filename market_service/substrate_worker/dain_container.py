@@ -2,8 +2,8 @@
 
 Runs every enabled substrate worker as a long-lived task (each task is the
 data-driven ``SubstrateWorkerCore.run_forever``: blocking XREADGROUP waits,
-no timer). A tiny HTTP control plane (``aiohttp``, localhost-bound) lets the
-harness / NOOA containers and operators invoke workers and read state over
+no timer). An HTTP control plane (``aiohttp``, restricted to the worker
+network in Compose) lets NOOA and operators invoke workers and read state over
 the SAME deterministic code path the CLI tools use (``substrate_worker.tools``)
 — Redis is the shared bus, this process is the computation host.
 
@@ -44,6 +44,8 @@ import argparse
 import asyncio
 import logging
 import os
+import socket
+from ipaddress import IPv4Address
 from typing import Any
 
 from aiohttp import web
@@ -56,6 +58,37 @@ from market_service.substrate_worker import tools as substrate_tools
 log = logging.getLogger(__name__)
 
 DEFAULT_CONTROL_PORT = 8041
+
+
+def _resolve_bind_address(host: str) -> str:
+    # Compose aliases are scoped to one network. Bind the resolved address,
+    # not the service name (which can resolve on both networks) or a wildcard.
+    try:
+        addresses = set(socket.gethostbyname_ex(host)[2])
+    except OSError as exc:
+        raise RuntimeError(f"cannot resolve listener host {host!r}") from exc
+    if len(addresses) != 1:
+        raise RuntimeError(f"listener host {host!r} must resolve to one IPv4 address")
+    address = IPv4Address(addresses.pop())
+    if address.is_unspecified or address.is_multicast or address.is_reserved:
+        raise RuntimeError(f"listener host {host!r} must be a specific unicast address")
+    return str(address)
+
+
+def _listener_addresses() -> tuple[str, str | None]:
+    """Select separate bind addresses before starting workers or HTTP sites."""
+    control = (os.environ.get("CALC_CONTROL_BIND_HOST") or "").strip()
+    probe = (os.environ.get("PROBE_BIND_HOST") or "").strip()
+    probe_enabled = bool((os.environ.get("PROBE_REDIS_URL") or "").strip())
+    if probe_enabled and not (control and probe):
+        raise RuntimeError(
+            "in-process probe requires CALC_CONTROL_BIND_HOST and PROBE_BIND_HOST"
+        )
+    control_address = _resolve_bind_address(control) if control else "127.0.0.1"
+    probe_address = _resolve_bind_address(probe) if probe_enabled else None
+    if control_address == probe_address:
+        raise RuntimeError("calculation control and probe must bind different addresses")
+    return control_address, probe_address
 
 
 def _settings() -> dict[str, Any]:
@@ -286,6 +319,7 @@ async def run_container() -> int:
         pg_strict_from_env,
     )
 
+    control_address, probe_address = _listener_addresses()
     s = _settings()
     store = RedisRuntimeStore(s["redis_url"], s["prefix"], s["maxlen"])
     workers = await build_workers(store)
@@ -300,30 +334,41 @@ async def run_container() -> int:
                        pg_store=pg_store, pg_strict=pg_strict_from_env())
     port = int(os.getenv("CALC_CONTROL_PORT") or DEFAULT_CONTROL_PORT)
     runner = web.AppRunner(http.app)
-    await runner.setup()
-    # Bound to every interface: the compose network is the boundary, and the
-    # port is published to host loopback only. Container-loopback would make
-    # the plane unreachable from the NOOA container that depends on it.
-    site = web.TCPSite(runner, "0.0.0.0", port)  # noqa: S104 — see above
-    await site.start()
-    _prov = {"GIT_SHA": "unknown", "GIT_DIRTY": "unknown", "BUILD_UTC": "unknown"}
+    probe_runner: web.AppRunner | None = None
     try:
-        with open("/app/BUILD_PROVENANCE", encoding="utf-8") as _fh:
-            for _raw in _fh.read().splitlines():
-                _k, _, _v = _raw.partition("=")
-                if _k.strip() in _prov:
-                    _prov[_k.strip()] = _v.strip()
-    except OSError:
-        pass
-    log.info("provenance plane=calculation sha=%s dirty=%s built=%s",
-             _prov["GIT_SHA"], _prov["GIT_DIRTY"], _prov["BUILD_UTC"])
-    log.info("calculation control plane on 0.0.0.0:%s (%d workers)", port, len(workers))
-    try:
+        await runner.setup()
+        await web.TCPSite(runner, control_address, port).start()
+        _prov = {"GIT_SHA": "unknown", "GIT_DIRTY": "unknown", "BUILD_UTC": "unknown"}
+        try:
+            with open("/app/BUILD_PROVENANCE", encoding="utf-8") as _fh:
+                for _raw in _fh.read().splitlines():
+                    _k, _, _v = _raw.partition("=")
+                    if _k.strip() in _prov:
+                        _prov[_k.strip()] = _v.strip()
+        except OSError:
+            pass
+        log.info("provenance plane=calculation sha=%s dirty=%s built=%s",
+                 _prov["GIT_SHA"], _prov["GIT_DIRTY"], _prov["BUILD_UTC"])
+        log.info("calculation control plane on %s:%s (%d workers)",
+                 control_address, port, len(workers))
+        if probe_address is not None:
+            from market_service.commands.probe_server import create_app
+
+            probe_runner = web.AppRunner(create_app())
+            await probe_runner.setup()
+            probe_port = int(os.getenv("PROBE_PORT") or "8050")
+            await web.TCPSite(probe_runner, probe_address, probe_port).start()
+            log.info("market probe door on %s:%s (tool ns.read)", probe_address, probe_port)
         results = await asyncio.gather(
             *(w.run_forever() for w in workers), return_exceptions=True)
         failures = [r for r in results if isinstance(r, BaseException)]
         return 0 if not failures else 1
     finally:
+        if probe_runner is not None:
+            try:
+                await probe_runner.cleanup()
+            except Exception:
+                log.exception("probe runner stop failed")
         await runner.cleanup()
         for w in workers:
             try:

@@ -5,11 +5,9 @@ for an operator who wants one envelope on stdout while debugging.
 
     python -m market_service.commands.probe_cli read --namespace substrate.tape \
         --symbol SOLUSDT
-    python -m market_service.commands.probe_cli read --namespace inference.latest \
-        --symbol SOLUSDT
-    python -m market_service.commands.probe_cli read --namespace runs \
-        --symbol SOLUSDT --count 5
-    python -m market_service.commands.probe_cli read --namespace __surface__
+    python -m market_service.commands.probe_cli read --namespace substrate \
+        --substrate tape --symbol SOLUSDT --count 5
+    python -m market_service.commands.probe_cli list
 
 Exit codes: 0 ok/empty, 1 error, 2 refused.
 """
@@ -31,20 +29,27 @@ def build_parser() -> argparse.ArgumentParser:
     short = tuple(name.split(".", 1)[1] for name in probe.TOOL_NAMES)
     parser.add_argument("tool", nargs="?",
                         choices=(*probe.TOOL_NAMES, *short, "list"),
-                        help="tool to run (canonical `market.read` or short "
+                        help="tool to run (canonical `ns.read` or short "
                              "`read`), or `list` for the names")
     parser.add_argument("--symbol", default=None)
     parser.add_argument("--venue", default=None)
     parser.add_argument("--namespace", default=None,
-                        help="market.read: a namespace id from market.surface")
+                        help="a readable namespace id")
     parser.add_argument("--series", default=None,
                         help="deprecated alias for --namespace (a durable series)")
     parser.add_argument("--substrate", default=None,
-                        help="market.history --series substrate: the worker name")
+                        help="required when namespace=substrate (the worker name)")
     parser.add_argument("--count", type=int, default=None,
-                        help="market.read: stream entries (default 3, max 20)")
+                        help="page size for streams/rows/lists/manifest children (default 5, max 50)")
     parser.add_argument("--limit", type=int, default=None,
-                        help="market.history: rows (default 10, max 50)")
+                        help="deprecated alias for --count")
+    parser.add_argument("--offset", type=int, default=None,
+                        help="skip this many entries/rows/children/items")
+    parser.add_argument("--path", default=None,
+                        help="canonical path into the payload (from mode=manifest)")
+    parser.add_argument("--mode", default=None,
+                        choices=("view", "manifest", "full"),
+                        help="view (bounded default), manifest (path index) or full (namespace-root raw)")
     return parser
 
 
@@ -52,11 +57,23 @@ def _params(args: argparse.Namespace) -> dict[str, object]:
     params: dict[str, object] = {}
     if args.series and not args.namespace:
         args.namespace = args.series
-    for key in ("symbol", "venue", "namespace", "substrate", "count", "limit"):
+    if args.count is None and args.limit is not None:
+        args.count = args.limit
+    for key in ("symbol", "venue", "namespace", "substrate", "count",
+                "offset", "path", "mode"):
         value = getattr(args, key, None)
         if value is not None:
             params[key] = value
     return params
+
+
+def _canonical_tool(name: str) -> str:
+    if name in probe.TOOL_NAMES:
+        return name
+    for tool in probe.TOOL_NAMES:
+        if tool.rsplit(".", 1)[-1] == name:
+            return tool
+    return name
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"tools": list(probe.TOOL_NAMES)}, indent=2))
         return 0
 
-    tool = args.tool if "." in args.tool else f"market.{args.tool}"
+    tool = _canonical_tool(args.tool)
     envelope = asyncio.run(probe.dispatch(tool, _params(args)))
     print(json.dumps(envelope, indent=2, default=str))
 

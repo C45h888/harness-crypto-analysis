@@ -23,9 +23,11 @@ class FakeStore:
     """Minimal stand-in for RedisRuntimeStore.read()."""
 
     def __init__(self, payloads: dict[str, Any] | None = None,
-                 fail: set[str] | None = None) -> None:
+                 fail: set[str] | None = None,
+                 lengths: dict[str, int] | None = None) -> None:
         self.payloads = payloads or {}
         self.fail = fail or set()
+        self.lengths = lengths or {}
         self.calls: list[tuple[str, dict[str, Any], Any]] = []
 
     async def read(self, namespace: str, *, ids: dict[str, Any],
@@ -34,6 +36,15 @@ class FakeStore:
         if namespace in self.fail:
             raise RuntimeError("plane unavailable")
         return self.payloads.get(namespace)
+
+    async def read_stream_length(self, namespace: str, *,
+                                 ids: dict[str, Any]) -> int:
+        if namespace in self.fail:
+            raise RuntimeError("plane unavailable")
+        if namespace in self.lengths:
+            return self.lengths[namespace]
+        value = self.payloads.get(namespace)
+        return len(value) if isinstance(value, list) else 0
 
     async def close(self) -> None:
         return None
@@ -130,23 +141,70 @@ class RedisReadTests(unittest.TestCase):
         self.assertIn("redis down", envelope["reason"])
 
 
-class SurfaceNamespaceTests(unittest.TestCase):
-    def test_surface_namespace_lists_the_declaration(self):
-        envelope = run(probe.dispatch("ns.read",
-                                      {"namespace": probe.SURFACE_NAMESPACE}))
+class RawReadTests(unittest.TestCase):
+    """Tooling-only raw read route (read-only, surface enforced, no clamp)."""
+
+    def test_raw_read_returns_unjournaled_payload(self):
+        payload = {"symbol": "SOLUSDT", "big": list(range(100))}
+        result = run(probe.raw_read(
+            "substrate.tape", symbol="solusdt", store=FakeStore({
+                "substrate.tape": payload,
+            })))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["payload"], payload)
+        self.assertEqual(result["source"], "redis-live")
+        self.assertNotIn("projection", result)
+
+    def test_raw_read_stream_returns_requested_count(self):
+        stream = [{"i": i} for i in range(50)]
+        result = run(probe.raw_read(
+            "micro.ofi", symbol="SOLUSDT", count=12,
+            store=FakeStore({"micro.ofi": stream})))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(result["payload"]), 12)
+        self.assertEqual(result["payload"][0]["i"], 0)
+
+    def test_raw_read_refuses_closed_redis_and_closed_series(self):
+        for namespace, needle in (
+            ("inference.latest", "OOAgent"),
+            ("governance.latest", "Governance"),
+            ("runs", "inference cycle"),
+            ("canonical_output", "inference cycle"),
+        ):
+            result = run(probe.raw_read(
+                namespace, symbol="SOLUSDT", store=FakeStore()))
+            self.assertEqual(result["status"], "refused", namespace)
+            self.assertIn(needle, result["reason"])
+
+    def test_raw_read_postgres_series_uses_history_fetch(self):
+        rows = [{"id": 1, "payload": {"x": 2}}]
+
+        async def fake(*_a, **_k):
+            return rows
+
+        result = run(probe.raw_read(
+            "substrate", symbol="SOLUSDT", substrate="tape",
+            count=3, history_fetch=fake))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["rows"], rows)
+        self.assertEqual(result["source"], "postgres-durable")
+
+    def test_surface_namespace_is_gone(self):
+        result = run(probe.raw_read("__surface__", store=FakeStore()))
+        self.assertEqual(result["status"], "refused")
+        self.assertIn("no such namespace", result["reason"])
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "__surface__"}, store=FakeStore()))
+        self.assertEqual(envelope["status"], "refused")
+        self.assertIn("no such namespace", envelope["reason"])
+
+    def test_surface_envelope_still_declares_operator_surface(self):
+        envelope = probe.surface_envelope()
         assert_envelope(self, envelope)
-        self.assertEqual(envelope["status"], "ok")
         data = envelope["data"]
         self.assertIn("substrate.tape", data["redis"]["readable"])
         self.assertIn("inference.latest", data["redis"]["closed"])
-        self.assertIn("raw.stream", data["redis"]["readable"])
-        self.assertIn("governance.latest", data["redis"]["closed"])
         self.assertEqual(data["unclassified"], [])
-
-    def test_surface_needs_no_symbol(self):
-        envelope = run(probe.dispatch("ns.read",
-                                      {"namespace": probe.SURFACE_NAMESPACE}))
-        self.assertEqual(envelope["status"], "ok")
 
 
 class PostgresReadTests(unittest.TestCase):
@@ -167,6 +225,41 @@ class PostgresReadTests(unittest.TestCase):
         self.assertEqual(envelope["status"], "ok")
         self.assertEqual(envelope["data"]["source"], "postgres-durable")
         self.assertEqual(envelope["data"]["rows"][0]["answer.headline"], "up")
+        self.assertTrue(envelope["data"]["projection"]["complete"])
+
+    def test_series_rows_mark_omissions_and_keep_top_level_columns(self):
+        row = {
+            "id": 1, "symbol": "SOLUSDT", "substrate": "tape", "status": "ok",
+            "observed_at": "t", "computed_at": "t", "trigger": "trig",
+            "freshness": "fresh", "missing_inputs": [],
+            "payload": {f"k{i}": i for i in range(60)},
+            "schema_version": 1, "created_at": "t",
+        }
+
+        async def fake(*_a, **_k):
+            return [row]
+
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "substrate", "symbol": "SOLUSDT",
+                        "substrate": "tape"},
+            history_fetch=fake))
+        assert_envelope(self, envelope)
+        projected = envelope["data"]["rows"][0]
+        self.assertIn("schema_version", projected)
+        self.assertIn("created_at", projected)
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertGreater(projection["omitted_count"], 0)
+        self.assertTrue(any(
+            path.startswith("rows[0].payload.") for path in projection["omitted"]))
+
+    def test_the_retired_runs_series_is_refused_with_its_declared_reason(self):
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "runs", "symbol": "SOLUSDT"}))
+        assert_envelope(self, envelope)
+        self.assertEqual(envelope["status"], "refused")
+        self.assertIn("inference cycle", envelope["reason"])
+        self.assertIn("OOAgent", envelope["reason"])
 
     def test_unavailable_history_is_an_error_envelope(self):
         async def boom(*_a, **_k):
@@ -199,9 +292,11 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(envelope["status"], "error")
         self.assertIn("unknown tool", envelope["reason"])
 
-    def test_the_only_tool_is_ns_read(self):
+    def test_probe_serves_internal_ns_read_and_model_schema_is_market_read(self):
         self.assertEqual(probe.TOOL_NAMES, ("ns.read",))
-        self.assertEqual([t["name"] for t in surface.tool_schemas()], ["ns.read"])
+        tools = surface.tool_schemas()
+        self.assertEqual([t["name"] for t in tools], ["market.read"])
+        self.assertEqual(tools[0]["exposed"], "market_read")
 
 
 class HistoryModuleTests(unittest.TestCase):
@@ -228,6 +323,16 @@ class HistoryModuleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             asyncio.run(history.fetch("nope", "SOLUSDT", url="postgresql://x/y"))
 
+    def test_retired_runs_series_is_rejected_before_connecting(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(history.fetch("runs", "SOLUSDT", url="postgresql://x/y"))
+
+    def test_offset_is_clamped_non_negative_and_bounded(self):
+        self.assertEqual(history.clamp_offset(-5), 0)
+        self.assertEqual(history.clamp_offset("nope"), 0)
+        self.assertEqual(history.clamp_offset(999_999), history.MAX_OFFSET)
+        self.assertEqual(history.clamp_offset("7"), 7)
+
 
 class ProjectionTests(unittest.TestCase):
     def test_scalars_caps_lists_and_depth(self):
@@ -240,7 +345,60 @@ class ProjectionTests(unittest.TestCase):
         self.assertLessEqual(len(probe.scalars({f"k{i}": i for i in range(100)})), 24)
 
     def test_scalars_truncates_long_strings(self):
-        self.assertLessEqual(len(probe.scalars({"blob": "x" * 500})["blob"]), 120)
+        value = probe.scalars({"blob": "x" * 500})["blob"]
+        self.assertLessEqual(len(value), 120)
+        self.assertTrue(value.endswith("…"))
+
+    def test_project_preserves_empty_dicts(self):
+        view, omitted = probe.project({"a": {}, "nested": {"empty": {}}, "b": 1})
+        self.assertEqual(view["a"], "{}")
+        self.assertEqual(view["nested.empty"], "{}")
+        self.assertEqual(view["b"], 1)
+        self.assertEqual(omitted, [])
+
+    def test_project_omits_exact_unseen_paths(self):
+        view, omitted = probe.project(
+            {"top": 1, "out": {"a": 1, "b": 2, "c": 3}, "later": 2},
+            max_fields=3, depth=3)
+        self.assertEqual(view, {"top": 1, "later": 2, "out.a": 1})
+        self.assertEqual(omitted, ["out.b", "out.c"])
+        self.assertNotIn("out", omitted)
+
+    def test_project_prioritizes_output_over_trigger_metadata(self):
+        payload = {
+            "schema_version": 2, "status": "healthy",
+            "trigger": {"predicates": {f"large_print:{i}": {"id": i, "qty": 60.0}
+                                       for i in range(30)}},
+            "freshness": {"window_minutes": 15},
+            "output": {
+                "tiered_large_flow": {"flow_5min": {"large_buy_usd": 1.0}},
+                "seller_aggression": {"classification": "MEDIUM"},
+                "large_prints": [{"id": 1, "qty": 60.0}],
+            },
+        }
+        view, omitted = probe.project(payload, max_fields=12, depth=3)
+        self.assertIn("output.tiered_large_flow.flow_5min.large_buy_usd", view)
+        self.assertTrue(any(k.startswith("output.") for k in view))
+        self.assertTrue(any(path.startswith("trigger.") for path in omitted))
+
+    def test_project_can_bound_serialized_size(self):
+        view, omitted = probe.project(
+            {"a": "x" * 120, "b": "y" * 120, "c": "z" * 120},
+            max_fields=48, max_chars=300)
+        self.assertGreater(len(omitted), 0)
+        self.assertLessEqual(len(json.dumps(view)), 400)
+
+    def test_project_omitted_paths_round_trip_through_path_parser(self):
+        payload = {"trigger": {"predicates": {
+            "ladder_shift@-4.9": {"from": 1, "to": 2},
+            "bucket.53.9": {"from": 3},
+        }}}
+        view, omitted = probe.project(payload, max_fields=1, depth=3)
+        self.assertTrue(omitted)
+        for path in omitted:
+            tokens = probe._parse_path(path)
+            probe._resolve_path(payload, tokens)
+        self.assertTrue(any(p.startswith('trigger.predicates["bucket.53.9"]') for p in omitted))
 
 
 class CliAliasTests(unittest.TestCase):
@@ -248,17 +406,33 @@ class CliAliasTests(unittest.TestCase):
         from market_service.commands import probe_cli
 
         args = probe_cli.build_parser().parse_args(
-            ["read", "--namespace", "runs", "--symbol", "SOLUSDT"])
+            ["read", "--namespace", "substrate.tape", "--symbol", "SOLUSDT"])
         self.assertEqual(args.tool, "read")
+
+    def test_short_alias_dispatches_to_ns_read(self):
+        import contextlib
+        import io
+        from market_service.commands import probe_cli
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = probe_cli.main(["read"])
+        self.assertEqual(code, 1)
+        envelope = json.loads(out.getvalue())
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("namespace", envelope["reason"])
+
+    def test_limit_is_a_deprecated_alias_for_count(self):
+        from market_service.commands import probe_cli
+
+        args = probe_cli.build_parser().parse_args(
+            ["read", "--namespace", "substrate.tape", "--limit", "7"])
+        self.assertEqual(probe_cli._params(args)["count"], 7)
 
     def test_list_is_a_command(self):
         from market_service.commands import probe_cli
 
         self.assertEqual(probe_cli.main(["list"]), 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ViewModeTests(unittest.TestCase):
@@ -286,6 +460,61 @@ class ViewModeTests(unittest.TestCase):
             store=store))
         self.assertEqual(envelope["data"]["mode"], "full")
         self.assertEqual(envelope["data"]["payload"]["status"], "ok")
+        self.assertTrue(envelope["data"]["projection"]["complete"])
+
+    def test_full_mode_truncation_keeps_projection_marker(self):
+        store = FakeStore({"substrate.tape": {
+            "status": "ok", "blob": "y" * 12_000,
+        }})
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "substrate.tape", "symbol": "SOLUSDT",
+                        "mode": "full"},
+            store=store))
+        self.assertEqual(envelope["status"], "ok")
+        self.assertTrue(envelope["budget_receipt"]["truncated"])
+        self.assertTrue(envelope["data"].get("_truncated"))
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertIn("__envelope__", projection["omitted"])
+
+    def test_wide_view_is_bounded_without_losing_projection(self):
+        payload = {f"field_{i:03d}": "x" * 120 for i in range(100)}
+        store = FakeStore({"substrate.tape": payload})
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "substrate.tape", "symbol": "SOLUSDT"},
+            store=store))
+        self.assertEqual(envelope["status"], "ok")
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+        self.assertNotIn("_truncated", envelope["data"])
+        self.assertLessEqual(len(envelope["data"]["payload"]), 48)
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertGreater(projection["omitted_count"], 0)
+
+    def test_empty_nested_dicts_are_visible_in_view(self):
+        store = FakeStore({"substrate.tape": {
+            "status": "ok", "empty": {}, "nested": {"e": {}}, "late": 1,
+        }})
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "substrate.tape", "symbol": "SOLUSDT"},
+            store=store))
+        payload = envelope["data"]["payload"]
+        self.assertEqual(payload["empty"], "{}")
+        self.assertEqual(payload["nested.e"], "{}")
+        self.assertTrue(envelope["data"]["projection"]["complete"])
+
+    def test_stream_marks_entries_beyond_count_and_ledger_cap(self):
+        store = FakeStore({"raw.stream": [{"i": i} for i in range(45)]})
+        envelope = run(probe.dispatch(
+            "ns.read", {"namespace": "raw.stream", "symbol": "SOLUSDT",
+                        "count": 45},
+            store=store))
+        self.assertEqual(len(envelope["data"]["payload"]), 30)
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertEqual(projection["omitted_count"], 15)
+        self.assertIn("[30]", projection["omitted"])
 
     def test_stream_entries_are_projected_per_entry(self):
         store = FakeStore({"raw.stream": [
@@ -298,3 +527,723 @@ class ViewModeTests(unittest.TestCase):
         payload = envelope["data"]["payload"]
         self.assertEqual(len(payload), 2)
         self.assertEqual(payload[0]["trades_normalized"], "[1 items]")
+
+
+class DeepReadContractTests(unittest.TestCase):
+    """Manifest, path drill-down, pagination and honest completeness."""
+
+    def setUp(self):
+        self.payload = {
+            "status": "ok",
+            "computed_at_ms": 1_700_000_000_000,
+            "futures": {
+                "order_book": {
+                    "bids": [[100.0, 2.0], [99.9, 3.0], [99.8, 4.0]],
+                    "asks": [[100.1, 1.0]],
+                },
+                "trades_raw": [{"p": 1, "q": 2}, {"p": 3, "q": 4}],
+            },
+            "output": {
+                "buckets": {
+                    "53.9": {"buy": 1, "sell": 2},
+                    "54.0": {"buy": 3, "sell": 4},
+                },
+                "large_prints": [{"id": i, "qty": i * 10} for i in range(30)],
+            },
+            "horizons": {"1h": {"fold": {"segments": [{"i": i} for i in range(4)]}}},
+        }
+        self.store = FakeStore({"raw.latest": self.payload})
+
+    def dispatch(self, params, store=None):
+        return run(probe.dispatch(
+            "ns.read", {"namespace": "raw.latest", "symbol": "SOLUSDT", **params},
+            store=store or self.store))
+
+    def test_view_reports_withheld_arrays_as_incomplete(self):
+        envelope = self.dispatch({})
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertIn("output.large_prints", projection["withheld_arrays"])
+        self.assertIn("futures.order_book.bids", projection["withheld_arrays"])
+        self.assertEqual(
+            envelope["data"]["payload"]["output.large_prints"], "[30 items]")
+
+    def test_manifest_lists_children_with_canonical_paths(self):
+        envelope = self.dispatch({"mode": "manifest"})
+        manifest = envelope["data"]["manifest"]
+        self.assertEqual(manifest["path"], "")
+        self.assertEqual(manifest["kind"], "dict")
+        paths = {child["path"]: child for child in manifest["children"]}
+        self.assertIn("futures", paths)
+        self.assertEqual(paths["futures"]["kind"], "dict")
+        # drill into order_book to see list descriptors
+        envelope = self.dispatch(
+            {"mode": "manifest", "path": "futures.order_book"})
+        children = {c["path"]: c for c in envelope["data"]["manifest"]["children"]}
+        bids = children["futures.order_book.bids"]
+        self.assertEqual(bids["kind"], "list")
+        self.assertEqual(bids["length"], 3)
+
+    def test_manifest_quotes_keys_containing_dots(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "path": "output.buckets"})
+        paths = {c["path"] for c in envelope["data"]["manifest"]["children"]}
+        self.assertIn('output.buckets["53.9"]', paths)
+        self.assertIn('output.buckets["54.0"]', paths)
+
+    def test_manifest_pagination_reports_slice(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "path": "output.buckets",
+             "offset": 1, "count": 1})
+        data = envelope["data"]
+        self.assertEqual(len(data["manifest"]["children"]), 1)
+        self.assertEqual(data["manifest"]["children"][0]["path"],
+                         'output.buckets["54.0"]')
+        self.assertEqual(data["slice"]["offset"], 1)
+        self.assertEqual(data["slice"]["returned"], 1)
+        self.assertFalse(data["slice"]["has_more"])
+
+    def test_path_reads_scalar_branch(self):
+        envelope = self.dispatch({"path": 'output.buckets["53.9"].buy'})
+        assert_envelope(self, envelope)
+        self.assertEqual(envelope["status"], "ok")
+        self.assertEqual(envelope["data"]["payload"], 1)
+        self.assertEqual(envelope["data"]["path"], 'output.buckets["53.9"].buy')
+        self.assertTrue(envelope["data"]["projection"]["complete"])
+
+    def test_path_reads_exact_list_slice_with_pagination(self):
+        envelope = self.dispatch(
+            {"path": "output.large_prints", "offset": 10, "count": 5})
+        data = envelope["data"]
+        self.assertEqual([item["id"] for item in data["payload"]],
+                         list(range(10, 15)))
+        self.assertEqual(data["slice"]["total"], 30)
+        self.assertEqual(data["slice"]["offset"], 10)
+        self.assertEqual(data["slice"]["returned"], 5)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 15)
+
+    def test_path_index_access(self):
+        envelope = self.dispatch(
+            {"path": "futures.order_book.asks[0][1]"})
+        self.assertEqual(envelope["data"]["payload"], 1.0)
+
+    def test_path_reads_dotted_key_with_bracket_syntax(self):
+        envelope = self.dispatch({"path": 'output.buckets["53.9"]'})
+        self.assertEqual(envelope["data"]["payload"], {"buy": 1, "sell": 2})
+
+    def test_missing_path_is_an_error_envelope_with_available_keys(self):
+        envelope = self.dispatch({"path": "output.missing"})
+        assert_envelope(self, envelope)
+        self.assertEqual(envelope["status"], "error")
+        self.assertTrue(envelope["data"]["invalid_path"])
+        self.assertIn("available:", envelope["reason"])
+
+    def test_out_of_range_index_is_an_error(self):
+        envelope = self.dispatch({"path": "futures.order_book.bids[99]"})
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("out of range", envelope["reason"])
+
+    def test_unknown_mode_is_an_error(self):
+        envelope = self.dispatch({"mode": "nope"})
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("unknown mode", envelope["reason"])
+
+    def test_path_list_page_shrinks_to_stay_inside_envelope(self):
+        big = {"rows": [{"blob": "x" * 900} for _ in range(20)]}
+        store = FakeStore({"raw.latest": big})
+        envelope = self.dispatch(
+            {"path": "rows", "count": 20}, store=store)
+        self.assertEqual(envelope["status"], "ok")
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+        self.assertNotIn("_truncated", envelope["data"])
+        data = envelope["data"]
+        self.assertLess(len(data["payload"]), 20)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertIsNotNone(data["slice"]["next_offset"])
+
+    def test_oversized_dict_path_falls_back_to_bounded_view_with_hint(self):
+        big = {"big": {f"field_{i:03d}": "x" * 200 for i in range(80)}}
+        store = FakeStore({"raw.latest": big})
+        envelope = self.dispatch({"path": "big"}, store=store)
+        self.assertEqual(envelope["status"], "ok")
+        data = envelope["data"]
+        self.assertIn("hint", data)
+        self.assertFalse(data["projection"]["complete"])
+        self.assertGreater(data["projection"]["omitted_count"]
+                           + data["projection"]["withheld_arrays_count"], 0)
+
+
+class StreamDeepReadTests(unittest.TestCase):
+    def setUp(self):
+        self.store = FakeStore({
+            "raw.stream": [
+                {"i": i, "nested": {"v": i}, "arr": [1, 2]}
+                for i in range(20)
+            ],
+        })
+
+    def dispatch(self, params):
+        return run(probe.dispatch(
+            "ns.read", {"namespace": "raw.stream", "symbol": "SOLUSDT", **params},
+            store=self.store))
+
+    def test_offset_pages_entries(self):
+        envelope = self.dispatch({"offset": 5, "count": 2})
+        data = envelope["data"]
+        self.assertEqual([e["i"] for e in data["payload"]], [5, 6])
+        self.assertEqual(data["slice"]["offset"], 5)
+        self.assertEqual(data["slice"]["returned"], 2)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 7)
+
+    def test_manifest_offset_paths_are_absolute(self):
+        envelope = self.dispatch({"mode": "manifest", "offset": 5, "count": 2})
+        children = envelope["data"]["manifest"]["children"]
+        self.assertEqual([c["path"] for c in children], ["[5]", "[6]"])
+        self.assertTrue(envelope["data"]["slice"]["has_more"])
+
+    def test_path_index_is_absolute_over_stream_entries(self):
+        envelope = self.dispatch({"path": "[7].nested"})
+        self.assertEqual(envelope["data"]["payload"], {"v": 7})
+
+
+class SeriesDeepReadTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [
+            {"id": i,
+             "payload": {"output": {"prints": [{"n": j} for j in range(4)]},
+                         "status": "ok"},
+             "computed_at": "t"}
+            for i in range(10)
+        ]
+
+    async def fake(self, name, symbol, **kwargs):
+        offset = kwargs.get("offset", 0)
+        limit = kwargs.get("limit", 10)
+        return self.rows[offset:offset + limit]
+
+    def dispatch(self, params):
+        return run(probe.dispatch(
+            "ns.read",
+            {"namespace": "substrate", "substrate": "tape",
+             "symbol": "SOLUSDT", **params},
+            history_fetch=self.fake))
+
+    def test_offset_is_passed_to_history_and_slice_reports_page(self):
+        envelope = self.dispatch({"offset": 2, "count": 2})
+        data = envelope["data"]
+        self.assertEqual([row["id"] for row in data["rows"]], [2, 3])
+        self.assertEqual(data["slice"]["offset"], 2)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 4)
+
+    def test_manifest_rows_lists_absolute_indices(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "offset": 2, "count": 2})
+        children = envelope["data"]["manifest"]["children"]
+        self.assertEqual([c["path"] for c in children], ["rows[2]", "rows[3]"])
+        self.assertTrue(envelope["data"]["slice"]["has_more"])
+
+    def test_path_reads_row_branch_and_pages_inner_list(self):
+        envelope = self.dispatch(
+            {"path": "rows[1].payload.output.prints", "offset": 1, "count": 2})
+        data = envelope["data"]
+        self.assertEqual(data["payload"], [{"n": 1}, {"n": 2}])
+        self.assertEqual(data["path"], "rows[1].payload.output.prints")
+        self.assertEqual(data["slice"]["total"], 4)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 3)
+
+    def test_manifest_on_row_payload(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "path": "rows[1].payload"})
+        manifest = envelope["data"]["manifest"]
+        self.assertEqual(manifest["path"], "rows[1].payload")
+        paths = {c["path"] for c in manifest["children"]}
+        self.assertIn("rows[1].payload.status", paths)
+
+
+class CliDeepReadTests(unittest.TestCase):
+    def test_deep_flags_parse_and_reach_params(self):
+        from market_service.commands import probe_cli
+
+        args = probe_cli.build_parser().parse_args([
+            "read", "--namespace", "raw.latest", "--mode", "manifest",
+            "--path", "futures.order_book", "--offset", "2", "--count", "3",
+        ])
+        params = probe_cli._params(args)
+        self.assertEqual(params["mode"], "manifest")
+        self.assertEqual(params["path"], "futures.order_book")
+        self.assertEqual(params["offset"], 2)
+        self.assertEqual(params["count"], 3)
+
+
+class PaginationCeilingTests(unittest.TestCase):
+    """The offset ceiling must terminate paging, never loop on next_offset."""
+
+    def test_stream_offset_ceiling_stops_with_capped_flag(self):
+        store = FakeStore(
+            {"raw.stream": [{"i": i} for i in range(500)]},
+            lengths={"raw.stream": 500},
+        )
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.stream", "symbol": "SOLUSDT",
+             "offset": 200, "count": 50},
+            store=store))
+        data = envelope["data"]
+        self.assertEqual(len(data["payload"]), 30)
+        self.assertFalse(data["slice"]["has_more"])
+        self.assertIsNone(data["slice"]["next_offset"])
+        self.assertTrue(data["slice"]["capped"])
+        self.assertEqual(data["slice"]["total"], 500)
+        # Stream view cap omits absolute indices, not page-relative ones.
+        self.assertIn("[230]", data["projection"]["omitted"])
+        self.assertIn("[249]", data["projection"]["omitted"])
+
+    def test_stream_paging_walk_terminates(self):
+        store = FakeStore(
+            {"raw.stream": [{"i": i} for i in range(500)]},
+            lengths={"raw.stream": 500},
+        )
+        seen: list[int] = []
+        offset = 0
+        for _ in range(20):
+            envelope = run(probe.dispatch(
+                "ns.read",
+                {"namespace": "raw.stream", "symbol": "SOLUSDT",
+                 "offset": offset, "count": 20},
+                store=store))
+            data = envelope["data"]
+            self.assertNotIn(offset, seen)
+            seen.append(offset)
+            if not data["slice"]["has_more"]:
+                break
+            offset = data["slice"]["next_offset"]
+        else:
+            self.fail("paging did not terminate")
+        self.assertEqual(seen, list(range(0, 201, 20)))
+        self.assertTrue(data["slice"]["capped"])
+
+    def test_stream_path_window_covers_the_full_page_ceiling(self):
+        store = FakeStore({"raw.stream": [{"i": i} for i in range(500)]})
+        ok = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.stream", "symbol": "SOLUSDT",
+             "path": "[249].i"},
+            store=store))
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["data"]["payload"], 249)
+        over = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.stream", "symbol": "SOLUSDT",
+             "path": "[250].i"},
+            store=store))
+        self.assertEqual(over["status"], "error")
+        self.assertIn("path index", over["reason"])
+
+    def test_path_list_at_offset_ceiling_reports_capped(self):
+        store = FakeStore({"raw.latest": {"items": list(range(300))}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "path": "items", "offset": 200, "count": 20},
+            store=store))
+        data = envelope["data"]
+        self.assertEqual(data["payload"], list(range(200, 220)))
+        self.assertFalse(data["slice"]["has_more"])
+        self.assertIsNone(data["slice"]["next_offset"])
+        self.assertTrue(data["slice"]["capped"])
+        self.assertEqual(data["slice"]["total"], 300)
+
+
+class EnvelopeShapeTests(unittest.TestCase):
+    """Probe-bounded deep reads must not be re-capped into marker dicts."""
+
+    def test_path_list_count_above_ledger_cap_keeps_list_shape(self):
+        store = FakeStore({"raw.latest": {
+            "items": [{"i": i} for i in range(40)],
+        }})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "path": "items", "count": 40},
+            store=store))
+        data = envelope["data"]
+        self.assertIsInstance(data["payload"], list)
+        self.assertEqual(len(data["payload"]), 40)
+        self.assertEqual(data["slice"]["returned"], 40)
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+        self.assertNotIn("__envelope__", data["projection"]["omitted"])
+
+    def test_manifest_children_above_ledger_cap_keep_list_shape(self):
+        store = FakeStore({"raw.latest": {f"k{i}": i for i in range(40)}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "mode": "manifest", "count": 40},
+            store=store))
+        children = envelope["data"]["manifest"]["children"]
+        self.assertIsInstance(children, list)
+        self.assertEqual(len(children), 40)
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+
+    def test_full_mode_keeps_raw_list_shape(self):
+        store = FakeStore({"raw.latest": {
+            "status": "ok", "items": list(range(40)),
+        }})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "mode": "full"},
+            store=store))
+        self.assertEqual(envelope["data"]["payload"]["items"], list(range(40)))
+        self.assertFalse(envelope["budget_receipt"]["truncated"])
+        self.assertTrue(envelope["data"]["projection"]["complete"])
+
+
+class CanonicalPathTests(unittest.TestCase):
+    """Every omitted/withheld/truncated path must round-trip through path=."""
+
+    def test_stream_view_paths_use_absolute_entry_indices(self):
+        store = FakeStore({"raw.stream": [
+            {"arr": [1, 2], **{f"k{j}": j for j in range(40)}}
+            for _ in range(20)
+        ]})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.stream", "symbol": "SOLUSDT",
+             "offset": 5, "count": 2},
+            store=store))
+        projection = envelope["data"]["projection"]
+        self.assertTrue(projection["omitted"])
+        self.assertTrue(all(path.startswith(("[5].", "[6]."))
+                            for path in projection["omitted"]))
+        self.assertEqual(projection["withheld_arrays"],
+                         ["[5].arr", "[6].arr"])
+
+    def test_path_read_omissions_are_rooted_at_the_branch(self):
+        payload = {"big": {f"field_{i:03d}": "x" * 200 for i in range(80)}}
+        store = FakeStore({"raw.latest": payload})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "path": "big"},
+            store=store))
+        omitted = envelope["data"]["projection"]["omitted"]
+        self.assertTrue(omitted)
+        self.assertTrue(all(path.startswith("big.") for path in omitted))
+        # The canonical path resolves back to the source value.
+        token = probe._parse_path(omitted[0])
+        self.assertNotIn(probe.PathError, [type(None)])
+        self.assertEqual(probe._resolve_path(payload, token),
+                         "x" * 200)
+
+    def test_stream_path_omissions_are_rooted_at_the_entry(self):
+        payload = {"big": {f"f{i}": "x" * 500 for i in range(80)}}
+        store = FakeStore({"raw.stream": [payload]})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.stream", "symbol": "SOLUSDT",
+             "path": "[0].big"},
+            store=store))
+        omitted = envelope["data"]["projection"]["omitted"]
+        self.assertTrue(omitted)
+        self.assertTrue(all(path.startswith("[0].big.") for path in omitted))
+
+    def test_path_list_item_projection_paths_are_canonical(self):
+        item = {"inner": {f"f{i}": "x" * 200 for i in range(80)}}
+        store = FakeStore({"raw.latest": {"items": [item, item]}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "path": "items", "count": 2},
+            store=store))
+        projection = envelope["data"]["projection"]
+        self.assertTrue(projection["omitted"])
+        self.assertTrue(all(path.startswith("items[0].inner.")
+                            for path in projection["omitted"]))
+        self.assertTrue(projection["truncated_values"])
+        self.assertTrue(all(path.startswith("items[0].inner.")
+                            for path in projection["truncated_values"]))
+
+    def test_postgres_row_projection_paths_use_absolute_indices(self):
+        row = {
+            "id": 7, "payload": {f"k{i}": i for i in range(60)},
+            "trigger": "t", "freshness": "f", "missing_inputs": [],
+        }
+
+        async def fake(_name, _symbol, **kwargs):
+            return [row] if kwargs.get("offset") == 42 else []
+
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "substrate", "symbol": "SOLUSDT",
+             "substrate": "tape", "offset": 42, "count": 1},
+            history_fetch=fake))
+        self.assertEqual(envelope["status"], "ok")
+        omitted = envelope["data"]["projection"]["omitted"]
+        self.assertTrue(omitted)
+        self.assertTrue(all(path.startswith("rows[42].")
+                            for path in omitted))
+
+
+class VenueAliasTests(unittest.TestCase):
+    """One request must read one canonical venue across both stores."""
+
+    def test_alias_resolves_before_the_data_filter(self):
+        # scope.py freezes the vocabulary: perps is an accepted input alias
+        # for futures. The probe resolves it BEFORE building Redis keys or a
+        # Postgres filter, so a single request cannot read Redis under the
+        # canonical venue while filtering the durable series under the alias.
+        self.assertEqual(probe._venue("perps"), "futures")
+        self.assertEqual(probe._venue("SPOT"), "spot")
+        # Unknown tokens keep their legacy lowercase pass-through.
+        self.assertEqual(probe._venue("fut"), "fut")
+
+        captured: dict = {}
+
+        async def fetch(_name, _symbol, **kwargs):
+            captured["venue"] = kwargs.get("venue")
+            return []
+
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "evidence", "symbol": "SOLUSDT", "venue": "perps"},
+            history_fetch=fetch))
+        self.assertEqual(captured["venue"], "futures")
+        self.assertEqual(envelope["data"]["venue"], "futures")
+
+
+class PostgresOffsetTests(unittest.TestCase):
+    """Offset, manifest and row-path addressing must agree past 50 rows."""
+
+    def setUp(self):
+        self.rows = [
+            {"id": i, "payload": {"x": i}, "status": "ok"}
+            for i in range(120)
+        ]
+
+    async def fetch(self, _name, _symbol, **kwargs):
+        offset = kwargs.get("offset", 0)
+        limit = kwargs.get("limit", 10)
+        return self.rows[offset:offset + limit]
+
+    async def count(self, _name, _symbol, **_kwargs):
+        return len(self.rows)
+
+    def dispatch(self, params, *, count_fn=True):
+        kwargs = {"history_fetch": self.fetch}
+        if count_fn:
+            kwargs["history_count"] = self.count
+        return run(probe.dispatch(
+            "ns.read",
+            {"namespace": "substrate", "substrate": "tape",
+             "symbol": "SOLUSDT", **params},
+            **kwargs))
+
+    def test_manifest_uses_sql_offset_and_reports_true_total(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "offset": 60, "count": 5})
+        data = envelope["data"]
+        self.assertEqual(envelope["status"], "ok")
+        self.assertEqual(
+            [child["path"] for child in data["manifest"]["children"]],
+            [f"rows[{i}]" for i in range(60, 65)])
+        self.assertEqual(data["manifest"]["length"], 120)
+        self.assertTrue(data["manifest"]["length_known"])
+        self.assertEqual(data["slice"]["offset"], 60)
+        self.assertEqual(data["slice"]["total"], 120)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 65)
+
+    def test_manifest_without_count_marks_length_unknown(self):
+        envelope = self.dispatch(
+            {"mode": "manifest", "offset": 60, "count": 5},
+            count_fn=False)
+        manifest = envelope["data"]["manifest"]
+        self.assertIsNone(manifest["length"])
+        self.assertFalse(manifest["length_known"])
+        self.assertIsNone(envelope["data"]["slice"]["total"])
+        self.assertTrue(envelope["data"]["slice"]["has_more"])
+
+    def test_path_can_read_rows_past_the_old_fifty_row_cap(self):
+        envelope = self.dispatch(
+            {"path": "rows[60].payload", "count": 5})
+        self.assertEqual(envelope["status"], "ok")
+        self.assertEqual(envelope["data"]["payload"], {"x": 60})
+
+    def test_last_legal_page_paths_are_addressable(self):
+        # offset=200 with count=50 is the widest legal page: the manifest may
+        # advertise rows[200..249], and the drill-down must follow every path
+        # the manifest emitted (same rule as stream entry paths).
+        self.rows = [
+            {"id": i, "payload": {"x": i}, "status": "ok"}
+            for i in range(300)
+        ]
+        manifest = self.dispatch({"mode": "manifest", "offset": 200, "count": 50})
+        children = manifest["data"]["manifest"]["children"]
+        self.assertEqual(children[-1]["path"], "rows[249]")
+        envelope = self.dispatch({"path": "rows[249].payload"})
+        self.assertEqual(envelope["status"], "ok")
+        self.assertEqual(envelope["data"]["payload"], {"x": 249})
+        # One past the last addressable row is refused, not silently empty.
+        over = self.dispatch({"path": "rows[250].payload"})
+        self.assertEqual(over["status"], "error")
+        self.assertIn("row index cap (249)", over["reason"])
+
+    def test_path_rows_pages_at_sql_offset(self):
+        envelope = self.dispatch(
+            {"path": "rows", "offset": 60, "count": 5})
+        data = envelope["data"]
+        self.assertEqual([row["id"] for row in data["payload"]],
+                         [60, 61, 62, 63, 64])
+        self.assertEqual(data["path"], "rows")
+        self.assertEqual(data["slice"]["offset"], 60)
+        self.assertEqual(data["slice"]["total"], 120)
+
+    def test_empty_postgres_paths_carry_a_projection(self):
+        async def empty(*_a, **_k):
+            return []
+
+        for params in (
+            {"path": "rows[0].payload"},
+            {"mode": "manifest", "path": "rows[0]"},
+        ):
+            envelope = run(probe.dispatch(
+                "ns.read",
+                {"namespace": "substrate", "substrate": "tape",
+                 "symbol": "SOLUSDT", **params},
+                history_fetch=empty))
+            self.assertEqual(envelope["status"], "empty")
+            self.assertIn("projection", envelope["data"])
+            self.assertTrue(envelope["data"]["projection"]["complete"])
+
+
+class StreamLengthTests(unittest.TestCase):
+    def test_manifest_reports_true_stream_length(self):
+        store = FakeStore(
+            {"micro.ofi": [{"i": i} for i in range(120)]},
+            lengths={"micro.ofi": 120})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "micro.ofi", "symbol": "SOLUSDT",
+             "mode": "manifest", "count": 5},
+            store=store))
+        data = envelope["data"]
+        self.assertEqual(data["manifest"]["length"], 120)
+        self.assertTrue(data["manifest"]["length_known"])
+        self.assertEqual(data["slice"]["total"], 120)
+        self.assertTrue(data["slice"]["has_more"])
+        self.assertEqual(data["slice"]["next_offset"], 5)
+
+    def test_view_slice_uses_true_stream_length(self):
+        store = FakeStore(
+            {"micro.ofi": [{"i": i} for i in range(120)]},
+            lengths={"micro.ofi": 120})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "micro.ofi", "symbol": "SOLUSDT",
+             "offset": 115, "count": 5},
+            store=store))
+        data = envelope["data"]
+        self.assertEqual(data["slice"]["total"], 120)
+        self.assertFalse(data["slice"]["has_more"])
+        self.assertIsNone(data["slice"]["next_offset"])
+
+    def test_store_without_length_metadata_reports_unknown(self):
+        class NoLengthStore(FakeStore):
+            read_stream_length = None
+
+        store = NoLengthStore({"micro.ofi": [{"i": i} for i in range(5)]})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "micro.ofi", "symbol": "SOLUSDT",
+             "mode": "manifest", "count": 5},
+            store=store))
+        manifest = envelope["data"]["manifest"]
+        self.assertIsNone(manifest["length"])
+        self.assertFalse(manifest["length_known"])
+
+
+class FullPathPolicyTests(unittest.TestCase):
+    def test_full_cannot_be_combined_with_path_on_redis(self):
+        store = FakeStore({"raw.latest": {"big": {f"f{i}": i for i in range(20)}}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "mode": "full", "path": "big"},
+            store=store))
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("namespace root", envelope["reason"])
+
+    def test_full_cannot_be_combined_with_path_on_postgres(self):
+        async def fake(*_a, **_k):
+            return []
+
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "substrate", "substrate": "tape",
+             "symbol": "SOLUSDT", "mode": "full",
+             "path": "rows[0].payload"},
+            history_fetch=fake))
+        self.assertEqual(envelope["status"], "error")
+        self.assertIn("namespace root", envelope["reason"])
+
+
+class TruncatedValueTests(unittest.TestCase):
+    def test_view_marks_leaf_truncation_incomplete(self):
+        store = FakeStore({"raw.latest": {
+            "long": "y" * 200, "ok": 1,
+        }})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT"},
+            store=store))
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertEqual(projection["truncated_values"], ["long"])
+        self.assertEqual(projection["truncated_values_count"], 1)
+        self.assertTrue(envelope["data"]["payload"]["long"].endswith("…"))
+
+    def test_manifest_scalar_marks_value_truncated(self):
+        store = FakeStore({"raw.latest": {"long": "y" * 200}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "mode": "manifest", "count": 1},
+            store=store))
+        child = envelope["data"]["manifest"]["children"][0]
+        self.assertTrue(child.get("value_truncated"))
+        self.assertFalse(envelope["data"]["projection"]["complete"])
+        self.assertIn("long",
+                      envelope["data"]["projection"]["truncated_values"])
+
+    def test_path_scalar_over_budget_marks_omitted_canonically(self):
+        store = FakeStore({"raw.latest": {"blob": "y" * 7000}})
+        envelope = run(probe.dispatch(
+            "ns.read",
+            {"namespace": "raw.latest", "symbol": "SOLUSDT",
+             "path": "blob"},
+            store=store))
+        projection = envelope["data"]["projection"]
+        self.assertFalse(projection["complete"])
+        self.assertEqual(projection["omitted"], ["blob"])
+
+
+class HistoryCountValidationTests(unittest.TestCase):
+    def test_count_validates_series_and_required_substrate(self):
+        with self.assertRaises(ValueError):
+            asyncio.run(history.count(
+                "nope", "SOLUSDT", url="postgresql://x/y"))
+        with self.assertRaises(ValueError):
+            asyncio.run(history.count(
+                "substrate", "SOLUSDT", url="postgresql://x/y"))
+        with self.assertRaises(ValueError):
+            asyncio.run(history.count(
+                "evidence", "", url="postgresql://x/y"))
+
+
+if __name__ == "__main__":
+    unittest.main()

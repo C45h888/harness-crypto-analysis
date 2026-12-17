@@ -6,12 +6,14 @@ One declaration, three consumers:
 * the prompt section the model reads (``prompt_section``),
 * the operator surface (``surface``).
 
-Policy (2026-12-14, revised): the agent gets **all of the market data and the
-interpretation** — every substrate and analysis projection, the raw evidence
-behind them, the microstructure planes, and the inference cycle's own
-conclusions. What stays closed is what is not market data: governance
-projections, operational telemetry, another agent's memory, poller control,
-and the worker heartbeat markers.
+Policy (2026-12-15, revised): the agent gets **all of the market data and
+evidence** — every substrate and analysis projection, the raw evidence behind
+them, the microstructure planes, and the durable Postgres series
+``substrate``/``evidence``/``tape``. What stays closed is what is not market
+evidence or belongs to the OOAgent: the inference cycle (``inference.*`` and
+the ``canonical_output`` ledger, including the retired ``runs`` series),
+governance projections, operational telemetry, another agent's memory,
+poller control, and the worker heartbeat markers.
 
 The reasoning: an interpreter that must guess at half the evidence will
 confabulate the other half. The boundary that matters is not "which numbers
@@ -33,7 +35,7 @@ from typing import Any
 
 from market_service.runtime.redis_store import NAMESPACES, Namespace
 
-SURFACE_VERSION = 2
+SURFACE_VERSION = 9
 
 #: Not market data — the operational/foreign planes. Everything else in
 #: ``NAMESPACES`` is readable.
@@ -91,6 +93,14 @@ KNOWN_POSTGRES_TABLES: frozenset[str] = frozenset(
 )
 
 POSTGRES_SERIES: frozenset[str] = frozenset(s for s, _, _ in READABLE_POSTGRES)
+
+#: Retired series names that must still refuse with the closed table's reason
+#: rather than "no such namespace". ``runs`` was the old name for the
+#: ``canonical_output`` ledger.
+CLOSED_POSTGRES_SERIES: dict[str, str] = {
+    "runs": "The inference cycle's ledger — the OOAgent's product, not market evidence.",
+    "canonical_output": "The inference cycle's ledger — the OOAgent's product, not market evidence.",
+}
 
 
 class SurfaceRefusal(Exception):
@@ -202,6 +212,11 @@ def require_readable(namespace: str) -> Namespace:
     return spec
 
 
+def closed_series_reason(namespace: str) -> str | None:
+    """Declared refusal reason for a retired/closed Postgres series name."""
+    return CLOSED_POSTGRES_SERIES.get(namespace)
+
+
 def validate() -> list[str]:
     """Unclassified Redis namespaces and Postgres tables. Empty means sound."""
     problems: list[str] = []
@@ -252,7 +267,7 @@ def surface() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Tool contract — one generic reader, shaped like the engine's ns.read
+# Tool contract — the Hermes market read surface
 # ---------------------------------------------------------------------------
 
 def _exposed(name: str) -> str:
@@ -261,43 +276,58 @@ def _exposed(name: str) -> str:
 
 
 def tool_schemas() -> list[dict[str, Any]]:
-    """The single read tool the plugin registers.
+    """The single model-facing read tool the Hermes plugin registers.
 
-    One tool, not five: the namespaces are data, not API surface. A new
-    projection must not require a new tool, and the model should not have to
-    learn a name per plane — it learns ``ns.read`` once.
+    ``view``/``manifest``/``full`` expose one isolated namespace through the
+    runtime's deepened namespace reader. The probe's internal
+    ``/tool/ns.read`` endpoint is not exposed to the model directly.
     """
     namespaces = sorted(readable_redis_ids() | POSTGRES_SERIES)
     return [
         {
-            "name": "ns.read",
-            "exposed": _exposed("ns.read"),
+            "name": "market.read",
+            "exposed": _exposed("market.read"),
             "description": (
-                "Read one namespace of the runtime. Redis namespaces are live "
-                "projections (each with age_ms); the Postgres series "
-                "(runs, substrate, evidence, tape) are durable history. "
-                "`null` means the value was not provided — never zero, never "
-                "unknown. A closed namespace is refused with the reason; "
-                "report the refusal instead of retrying. `count` bounds a "
-                "stream. `data.projection.omitted` lists any nested path the "
-                "view left out — an absent field with that list is a cut-off, "
-                "not a fact. Read the declaration with "
-                "`namespace=\"__surface__\"` (no symbol needed)."
+                "Read the SOLUSDT runtime market data through one isolated "
+                "namespace. Pass `namespace` with `mode=\"view\"` (bounded "
+                "scalar view), `mode=\"manifest\"` (canonical child paths; "
+                "`length_known` is false when a paged total is unknown), or "
+                "`mode=\"full\"` (raw namespace root). The reader supports "
+                "`path`, `offset`, `count`, `substrate` (for "
+                "namespace=substrate), `symbol` and `venue`. `null` means "
+                "not provided — never zero. `data.projection.complete` is "
+                "false when fields were omitted, arrays withheld, or long "
+                "strings truncated (`omitted`, `withheld_arrays`, "
+                "`truncated_values`); `data.slice` carries `has_more`, "
+                "`next_offset`, `capped`. Closed namespaces are refused with "
+                "the reason — report the refusal, do not retry. For ad-hoc "
+                "deep work use the separate code execution tool and its "
+                "tooling helper."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["view", "manifest", "full"],
+                        "description": (
+                            "view (default): bounded scalar view of one "
+                            "namespace. manifest: canonical child paths. "
+                            "full: raw namespace root. `namespace` is "
+                            "required in every mode."
+                        ),
+                    },
                     "namespace": {
                         "type": "string",
-                        "enum": namespaces + ["__surface__"],
+                        "enum": namespaces,
                         "description": (
-                            "A Redis namespace id or a Postgres series. "
-                            "__surface__ returns the readable/closed declaration."
+                            "Read target: a readable Redis namespace id or a "
+                            "Postgres series. Required."
                         ),
                     },
                     "symbol": {
                         "type": "string",
-                        "description": "Instrument, e.g. SOLUSDT (not needed for __surface__).",
+                        "description": "Instrument, e.g. SOLUSDT (default).",
                     },
                     "venue": {
                         "type": "string",
@@ -308,20 +338,40 @@ def tool_schemas() -> list[dict[str, Any]]:
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50,
-                        "description": "Entries for a stream namespace / rows for a series (default 5).",
+                    "description": (
+                        "Page size: entries for a stream, rows for a "
+                        "series, items in a list at `path`, or manifest "
+                        "children (default 5; 20 for path/manifest). Stream "
+                        "views are additionally capped at 30 entries per "
+                        "page; extra indices are named in projection.omitted "
+                        "and remain addressable by path within the readable "
+                        "window."
+                    ),
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 200,
+                        "description": (
+                            "Skip this many entries/rows/children/items. "
+                            "Applies to streams/series/manifest when path is "
+                            "omitted, or to a list addressed by path; "
+                            "data.slice carries has_more/next_offset/capped. "
+                            "Pages stop at the offset ceiling (200)."
+                        ),
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Canonical path into the payload (copy paths from "
+                            "mode=manifest), e.g. output.large_prints, "
+                            "futures.order_book.bids, or rows[0].payload. "
+                            "Keys with dots use bracket form [\"53.9\"]."
+                        ),
                     },
                     "substrate": {
                         "type": "string",
                         "description": "Worker name, required when namespace=substrate.",
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["view", "full"],
-                        "description": (
-                            "view (default) projects a payload to bounded, "
-                            "citable scalars; full returns it whole and may "
-                            "truncate. Use full only for a specific deep read."
-                        ),
                     },
                 },
                 "required": ["namespace"],
@@ -337,7 +387,7 @@ def tool_schemas() -> list[dict[str, Any]]:
 _CLOSED_FAMILIES: tuple[tuple[str, str], ...] = (
     ("*.supervisor", "Worker heartbeats — liveness, not evidence."),
     ("raw.dedupe", "Poller write-path housekeeping."),
-    ("inference.*, postgres.runs", "The OOAgent's conclusions and FSM state — not market evidence, and never this agent's input."),
+    ("inference.*, runs/canonical_output", "The OOAgent's conclusions and FSM state — not market evidence, and never this agent's input."),
     ("governance.*, telemetry.*, agent.artifacts, poller.*", "Not market evidence."),
 )
 
@@ -345,7 +395,7 @@ _CLOSED_FAMILIES: tuple[tuple[str, str], ...] = (
 def prompt_section(max_chars: int = 4000) -> str:
     """Compact text form: readable ids, then the closed families."""
     lines: list[str] = [
-        "READ SURFACE (read-only; ns.read is the only door)",
+        "MARKET READ SURFACE (read-only; market.read is the model door)",
         "",
         "Redis live projections (age_ms on every read):",
     ]
@@ -354,13 +404,18 @@ def prompt_section(max_chars: int = 4000) -> str:
     lines.append("Postgres durable series (newest first, bounded):")
     lines.extend(f"  {series}" for series, _, _ in READABLE_POSTGRES)
     lines.append("")
+    lines.append(
+        "DEEP READS: mode=\"manifest\" lists paths; path=\"...\" reads one "
+        "branch; offset/count page lists, streams and rows; data.slice.has_more "
+        "tells you to continue; mode=\"full\" is namespace-root raw only.")
+    lines.append("")
     lines.append("CLOSED — a refusal is a finding; do not retry:")
     lines.extend(f"  {family}: {reason}" for family, reason in _CLOSED_FAMILIES)
 
     text = "\n".join(lines)
     if len(text) <= max_chars:
         return text
-    marker = "\n  … surface truncated; read namespace __surface__ for the rest"
+    marker = "\n  … surface truncated; the full declaration is available to the operator"
     return text[: max(0, max_chars - len(marker))].rstrip() + marker
 
 
@@ -380,6 +435,7 @@ def describe() -> dict[str, Any]:
 __all__ = [
     "CLOSED_EXACT",
     "CLOSED_POSTGRES",
+    "CLOSED_POSTGRES_SERIES",
     "CLOSED_PREFIXES",
     "KNOWN_POSTGRES_TABLES",
     "POSTGRES_SERIES",
@@ -388,6 +444,7 @@ __all__ = [
     "ReadableNamespace",
     "SurfaceRefusal",
     "closed_redis_namespaces",
+    "closed_series_reason",
     "describe",
     "postgres_surface",
     "prompt_section",

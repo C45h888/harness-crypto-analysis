@@ -9,17 +9,20 @@ keys). These tests pin the contract that makes it usable as that seam:
    Postgres exactly like an in-process one, never Redis-only.
 2. It validates the request — a bad symbol or an unknown substrate name is a
    4xx the caller can distinguish from "worker dormant".
-3. It binds an address reachable from other containers.
+3. The control and embedded probe use distinct non-wildcard listener addresses.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import unittest
 from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from market_service.runtime import history, probe
+from market_service.substrate_worker import dain_container
 from market_service.substrate_worker.dain_container import CalcHttpApp
 from tests.test_substrate_worker_core import _FakeRedis, _FakeStore
 
@@ -104,16 +107,65 @@ class InvokeValidationTests(unittest.TestCase):
 
 
 class ControlPlaneBindTests(unittest.TestCase):
-    """The plane must be reachable from other containers on the compose net."""
+    _env = {
+        "CALC_CONTROL_BIND_HOST": "calculation-control",
+        "PROBE_BIND_HOST": "calculation-probe",
+        "PROBE_REDIS_URL": "redis://interpret:fixture@redis:6379/0",
+    }
 
-    def test_binds_all_interfaces_not_container_loopback(self):
-        import inspect
+    def _resolve(self, addresses):
+        return patch.object(dain_container.socket, "gethostbyname_ex",
+                            side_effect=lambda host: (host, [], addresses[host]))
 
-        from market_service.substrate_worker import dain_container
+    def test_scoped_aliases_resolve_to_distinct_addresses(self):
+        with patch.dict(os.environ, self._env, clear=True), self._resolve({
+            "calculation-control": ["192.0.2.10"],
+            "calculation-probe": ["198.51.100.10"],
+        }):
+            self.assertEqual(dain_container._listener_addresses(),
+                             ("192.0.2.10", "198.51.100.10"))
 
-        source = inspect.getsource(dain_container.run_container)
-        self.assertIn('"0.0.0.0"', source)
-        self.assertNotIn('"127.0.0.1"', source)
+    def test_aliases_that_select_the_same_interface_are_rejected(self):
+        with patch.dict(os.environ, self._env, clear=True), self._resolve({
+            "calculation-control": ["192.0.2.10"],
+            "calculation-probe": ["192.0.2.10"],
+        }), self.assertRaisesRegex(RuntimeError, "different addresses"):
+            dain_container._listener_addresses()
+
+    def test_dual_homed_name_and_wildcard_are_not_valid_bind_hosts(self):
+        for addresses in (["192.0.2.10", "198.51.100.10"], ["0.0.0.0"]):
+            with self.subTest(addresses=addresses), self._resolve({"name": addresses}):
+                with self.assertRaises(RuntimeError):
+                    dain_container._resolve_bind_address("name")
+
+    def test_embedded_probe_requires_both_bind_hosts(self):
+        for missing in ("CALC_CONTROL_BIND_HOST", "PROBE_BIND_HOST"):
+            env = {k: v for k, v in self._env.items() if k != missing}
+            with self.subTest(missing=missing), patch.dict(os.environ, env, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "requires .*_BIND_HOST"):
+                    dain_container._listener_addresses()
+
+    def test_without_probe_control_defaults_to_loopback(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(dain_container._listener_addresses(), ("127.0.0.1", None))
+
+
+class ProbeCredentialTests(unittest.TestCase):
+    def test_writer_urls_are_not_fallbacks_for_either_store(self):
+        with patch.dict(os.environ, {"REDIS_URL": "redis://writer",
+                                     "DATABASE_URL": "postgresql://writer"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "PROBE_REDIS_URL"):
+                probe.open_store()
+            with self.assertRaisesRegex(history.HistoryUnavailable, "READER_DATABASE_URL"):
+                history.reader_url()
+
+    def test_redis_store_is_opened_with_reader_url(self):
+        reader = "redis://interpret:fixture@redis:6379/0"
+        with patch.dict(os.environ, {"PROBE_REDIS_URL": reader,
+                                     "REDIS_URL": "redis://writer"}, clear=True), \
+                patch.object(probe, "RedisRuntimeStore") as store:
+            self.assertIs(probe.open_store(), store.return_value)
+            self.assertEqual(store.call_args.args[0], reader)
 
 
 if __name__ == "__main__":

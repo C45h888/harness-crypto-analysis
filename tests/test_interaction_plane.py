@@ -93,3 +93,20 @@ class PromptHeaderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SegmentToolTruthTests(unittest.TestCase):
+    """A segment may only advertise tools that exist in the tool registry."""
+
+    def test_every_segment_tool_is_a_registered_tool_or_ns_read(self):
+        from market_service.nooa_harness.inference.tooling.registry import TOOL_NAMES
+
+        for tool in segments.all_tool_names():
+            self.assertIn(tool, set(TOOL_NAMES) | {"ns.read"}, msg=tool)
+
+    def test_no_phantom_segment_tools(self):
+        tools = set(segments.all_tool_names())
+        for phantom in ("inference.trigger", "poller-symbols", "poller-status",
+                        "micro.status", "micro.events", "micro.ofi",
+                        "micro.evidence"):
+            self.assertNotIn(phantom, tools)

@@ -79,11 +79,21 @@ def cap_lists(value: Any, max_items: int) -> tuple[Any, bool]:
     return _cap(value), truncated
 
 
-def truncate_data(data: Any, *, segment: str, mode: str) -> tuple[Any, dict[str, Any]]:
-    """Enforce the segment/mode byte roof. Returns (data, budget_receipt)."""
+def truncate_data(
+    data: Any, *, segment: str, mode: str, enforce_list_cap: bool = True,
+) -> tuple[Any, dict[str, Any]]:
+    """Enforce the segment/mode byte roof. Returns (data, budget_receipt).
+
+    ``enforce_list_cap=False`` is for callers that already bound their own
+    lists and must preserve the response shape (the probe's deep-read
+    path/manifest pages); the byte roof still applies.
+    """
     roof = char_roof(mode)
-    cap = list_cap(segment)
-    capped, list_truncated = cap_lists(data, cap)
+    if enforce_list_cap:
+        cap = list_cap(segment)
+        capped, list_truncated = cap_lists(data, cap)
+    else:
+        capped, list_truncated = data, False
     try:
         rendered = json.dumps(capped, default=str)
     except Exception:
@@ -121,10 +131,13 @@ def wrap_result(
     mode: str,
     status: str = "ok",
     reason: str | None = None,
+    enforce_list_cap: bool = True,
 ) -> dict[str, Any]:
     """Wrap a deterministically projected view in the ToolResult envelope."""
     effective_mode, warning = enforce_mode(segment, mode)
-    capped, receipt = truncate_data(data, segment=segment, mode=effective_mode)
+    capped, receipt = truncate_data(
+        data, segment=segment, mode=effective_mode,
+        enforce_list_cap=enforce_list_cap)
     if warning:
         receipt = {**receipt, "human_only_warning": warning}
     null_fields = find_nulls(capped) if isinstance(capped, dict) else []

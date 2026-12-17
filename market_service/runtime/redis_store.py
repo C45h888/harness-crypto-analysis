@@ -162,10 +162,16 @@ class Namespace:
 SUBSTRATE_NAMES: tuple[str, ...] = (
     "anchors", "delta", "density", "ladders", "large_print", "migration",
     "oi", "signals", "tape", "technicals", "tiers", "volume_profile",
+    # Microstructure-stream aggregators (event tape + OFI intervals).
+    "absorption", "ofi_windows",
 )
 ANALYSIS_NAMES: tuple[str, ...] = (
     "demand", "liquidation", "oi_analysis", "regime", "stage",
     "wall_migration",
+    # Domains with a pure analysis module but no projecting owner until the
+    # gold decomposition. The microstructure-stream aggregators (OFI windows,
+    # absorption) live in the calculation plane.
+    "auction", "floor_ledger", "path_absorption",
 )
 
 
@@ -748,6 +754,15 @@ class RedisRuntimeStore:
                 out.append(value)
         return out
 
+    async def read_stream_length(
+        self, namespace: str, *, ids: dict[str, Any],
+    ) -> int:
+        """Exact current entry count of a stream namespace (`XLEN`)."""
+        self.ns(namespace)
+        ids = self._normalize_ids(ids)
+        key = self.key(namespace, **ids)
+        return int(await self.redis.xlen(key) or 0)
+
     async def read_stream_pages(
         self, namespace: str, *, ids: dict[str, Any],
         start: str = "-", end: str = "+", page: int = 500,
@@ -1288,4 +1303,3 @@ class RedisRuntimeStore:
                 self.governance_supervisor_key(plane, symbol)))
         except Exception:
             return False
-
