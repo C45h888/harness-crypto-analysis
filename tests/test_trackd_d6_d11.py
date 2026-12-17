@@ -67,6 +67,7 @@ def _fit_pairs(n: int = 150, horizon: int = 5_000):
 # ---- D6 ----
 def test_forward_scenario_curves_and_bands():
     fit, pairs, _ = _fit_pairs()
+    fit = dataclasses.replace(fit, status="validated", validation_status="validated")
     x = _vec(5_000, ofi="4")
     spot = Decimal("100")
     args = {"spot_price": spot, "targets": [Decimal("100.10")],
@@ -74,17 +75,23 @@ def test_forward_scenario_curves_and_bands():
     refused = F.evaluate_forward_scenario(fit, x, **args)
     assert refused["probability_reason"] == "calibration_not_provided"
     assert refused["targets"][0]["p_ge"] is None
-    # A matched receipt enables Gaussian projections, not calibration of each target.
-    cal = {**F.calibration_report(fit, pairs), "status": "passed"}
+    # A matching threshold receipt enables that threshold's estimate only.
+    cal = {**F.calibration_report(fit, pairs, theta_ticks=Decimal("10")), "status": "passed"}
     out = F.evaluate_forward_scenario(fit, x, **args, calibration=cal)
-    assert out["probability_status"] == "model_implied"
+    assert out["probability_status"] == "refused"  # invalidation threshold is -10
     assert out["kind"] == "forward-conditional (horizon-native)"
-    assert out["scenario_version"] == "fwd-scenario-v1"
+    assert out["scenario_version"] == "fwd-scenario-v2"
     t = out["targets"][0]
     assert t["p_ge"] is not None
-    assert float(t["p_lo"]) <= float(t["p_ge"]) <= float(t["p_hi"])
+    assert t["p_lo"] is None and t["p_hi"] is None  # no independence-assumed band
     s = out["invalidations"][0]
-    assert s["p_le"] is not None
+    assert s["p_le"] is None
+    cal_s = {**F.calibration_report(fit, pairs, theta_ticks=Decimal("-10")), "status": "passed"}
+    stop_out = F.evaluate_forward_scenario(
+        fit, x, spot_price=spot, targets=[], invalidations=[Decimal("99.90")],
+        tick_size=TICK, calibration=cal_s)
+    assert stop_out["probability_status"] == "model_implied"
+    assert stop_out["invalidations"][0]["p_le"] is not None
     # T == spot edge -> d_req 0
     out2 = F.evaluate_forward_scenario(
         fit, x, spot_price=spot, targets=[spot],
@@ -253,6 +260,7 @@ def test_evidence_v2_compose_and_nulls():
 # ---- D11 ----
 def test_discipline_go_and_nogo():
     fit, pairs, _ = _fit_pairs()
+    fit = dataclasses.replace(fit, status="validated", validation_status="validated")
     assert fit.comparator, "D4 comparator required for discipline"
     good = discipline_audit(
         forward_pairs=pairs, fits={5_000: fit},

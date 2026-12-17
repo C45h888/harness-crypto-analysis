@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 from decimal import Decimal, localcontext
-from math import erf, sqrt as _sqrt
 from typing import Any
 
 from .contracts import (
@@ -23,11 +22,7 @@ from .contracts import (
 )
 
 PRECISION = 50
-SPLIT_LABEL = "time-ordered 70/30 train/test"
-
-
-def _phi(z: float) -> float:
-    return 0.5 * (1.0 + erf(z / _sqrt(2.0)))
+SPLIT_LABEL = "descriptive full-window mean-X; no sampling inference"
 
 
 def _hypo_input_hash(fit: ForwardFit, hypothesis_id: str, h0: str, h1: str,
@@ -56,13 +51,11 @@ def test_hypothesis(
     m_tests: int = 1,
     method: str = "bonferroni",
 ) -> HypothesisEvidence:
-    """One-sided test of E[dP|X]>0 from a FITTED ForwardFit (pure).
+    """Descriptive E[Y(h)|X at the sample mean] from a fitted ForwardFit.
 
-    Effect = expected Y(h) at the mean-x of usable pairs; SE from fit
-    stderr projection (stated normal-approx). Multiplicity: bonferroni
-    default (p_adj=min(1,p*m)); holm recorded as holm-m=N (same
-    single-test adjustment, family noted); "none" only when m==1
-    pre-registered single. Raises on insufficient fits.
+    Overlapping forward labels are not treated as independent observations;
+    no SE, interval, or p-value is emitted. Bridged long-horizon fits are
+    projections, not a measured long-horizon test, and are refused here.
     """
     if not hypothesis_id:
         raise ValueError("hypothesis_id is required (pre-registration)")
@@ -70,14 +63,11 @@ def test_hypothesis(
         raise ValueError("m_tests must be >= 1")
     if fit.status not in ("validated", "provisional"):
         raise ValueError(f"cannot test hypothesis from {fit.status} fit {fit.fit_id}")
-    # Label horizon: a bridged long-horizon fit (horizon_bridge) has no
-    # in-window labels at H — the effect model is evaluated at H but the
-    # usable pairs are the source horizon's labels (mean-x over the same
-    # tape window). Native fits label at their own horizon.
-    label_horizon_ms = fit.horizon_ms
     if fit.bridge:
-        label_horizon_ms = int(
-            fit.bridge.get("source_horizon_ms") or fit.horizon_ms)
+        raise ValueError("cannot significance-test a bridged long-horizon projection")
+    # Label horizon: a bridged long-horizon fit (horizon_bridge) has no
+    # in-window labels at H. Native fits label at their own horizon.
+    label_horizon_ms = fit.horizon_ms
     usable = [p for p in pairs
               if p.x.quality == "exact_feed"
               and p.y_ticks.get(label_horizon_ms) is not None]
@@ -95,25 +85,11 @@ def test_hypothesis(
             mean_x[k] = sum(vals, Decimal(0)) / Decimal(len(vals)) if vals else Decimal(0)
         effect = betas.get("intercept", Decimal(0)) + sum(
             betas[k] * mean_x[k] for k in keys)
-        # SE projection from per-coefficient stderr (independence approx, stated).
-        se: Decimal | None = None
-        try:
-            terms = []
-            if fit.stderr.get("intercept") is not None:
-                terms.append(Decimal(str(fit.stderr["intercept"])) ** 2)
-            for k in keys:
-                s = fit.stderr.get(k)
-                if s is not None:
-                    terms.append((Decimal(str(s)) * abs(mean_x[k])) ** 2)
-            se = sum(terms, Decimal(0)).sqrt() if terms else None
-        except Exception:
-            se = None
+        if not effect.is_finite():
+            raise ValueError("non-finite hypothesis effect")
+        se = None
         ci_lo = ci_hi = None
         p_val: Decimal | None = None
-        if se is not None and se > 0:
-            ci_lo = effect - Decimal("1.96") * se
-            ci_hi = effect + Decimal("1.96") * se
-            p_val = Decimal(str(1.0 - _phi(float(effect / se))))
         # Multiplicity adjustment (family size actually tried).
         adj_label: str
         p_adj = p_val
@@ -136,7 +112,7 @@ def test_hypothesis(
             "ci_hi": format(ci_hi, "f") if ci_hi is not None else None,
             "p_value": format(p_adj, "f") if p_adj is not None else None,
             "equiv_stat": None,
-            "method": f"ols-hc0-onesided-v1:{method}",
+            "method": "descriptive-mean-x-no-inference-v1",
             "n": n, "split": SPLIT_LABEL,
             "oos_skill": fit.oos_skill,
             "multiplicity_adj": adj_label, "m_tests": m_tests,

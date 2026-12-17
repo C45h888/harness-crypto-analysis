@@ -885,10 +885,13 @@ def inference_group() -> None:
 @click.option("--target", default=None,
               help="scenario price target (quote currency): the 'can price hit X?' "
                    "level evaluated at --horizon (persists on deterministic_state.scenario)")
+@click.option("--invalidation", default=None,
+              help="opposite-side price that invalidates the target-before-invalidation hypothesis")
 @click.option("--horizon", default="1h", type=click.Choice(["15m", "1h", "4h"]),
               help="scenario horizon for the OFI exceedance distribution (default 1h)")
 def inference_run(symbol: str, venue: str, task: str | None,
-                  target: str | None, horizon: str, json_only: bool) -> None:
+                  target: str | None, invalidation: str | None,
+                  horizon: str, json_only: bool) -> None:
     """Request one task-directed inference cycle now; no --force needed."""
     scenario = None
     if target is not None:
@@ -900,6 +903,14 @@ def inference_run(symbol: str, venue: str, task: str | None,
         if target_dec is None or target_dec <= 0:
             raise click.ClickException(f"unparseable --target: {target!r}")
         scenario = {"target_price": str(target_dec), "horizon": horizon}
+        if invalidation is not None:
+            try:
+                invalidation_dec = Decimal(str(invalidation))
+            except Exception:
+                invalidation_dec = None
+            if invalidation_dec is None or invalidation_dec <= 0:
+                raise click.ClickException(f"unparseable --invalidation: {invalidation!r}")
+            scenario["invalidation_price"] = str(invalidation_dec)
 
     async def _run() -> dict[str, Any]:
         from market_service.nooa_harness.inference_runner import run_inference_once
@@ -1002,6 +1013,125 @@ def inference_history(symbol: str, venue: str, limit: int) -> None:
             await postgres.close()
 
     _emit(asyncio.run(_run()))
+
+
+def _read_json_document(path: str) -> Any:
+    from pathlib import Path
+
+    try:
+        return json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise click.ClickException(f"cannot read JSON {path!r}: {exc}") from exc
+
+
+def _tape_from_document(document: Any) -> tuple[list[Any], list[dict[str, Any]]]:
+    from market_service.microstructure.contracts import OrderBookEvent
+
+    spans: list[dict[str, Any]] = []
+    rows = document
+    if isinstance(document, dict):
+        rows = document.get("events", document.get("tape"))
+        raw_spans = document.get("degraded_spans") or []
+        if not isinstance(raw_spans, list):
+            raise click.ClickException("tape degraded_spans must be a list")
+        spans = raw_spans
+    if not isinstance(rows, list) or not rows:
+        raise click.ClickException("tape must be a non-empty JSON list of order-book events")
+    try:
+        events = [OrderBookEvent.from_dict(row) if isinstance(row, dict) else row for row in rows]
+        if any(not hasattr(event, "current") for event in events):
+            raise ValueError("not an order-book event")
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise click.ClickException(f"invalid order-book tape: {exc}") from exc
+    return events, spans
+
+
+def _hypotheses_from_document(document: Any) -> list[dict[str, Any]]:
+    if isinstance(document, list):
+        rows = document
+    elif isinstance(document, dict) and isinstance(document.get("hypotheses"), list):
+        rows = document["hypotheses"]
+    elif isinstance(document, dict) and isinstance(document.get("target_hypothesis"), dict):
+        rows = [document["target_hypothesis"]]
+    elif isinstance(document, dict) and document.get("hypothesis_id"):
+        rows = [document]
+    elif isinstance(document, dict):
+        record = document.get("record") if isinstance(document.get("record"), dict) else document
+        run_record = record.get("run_record") if isinstance(record.get("run_record"), dict) else {}
+        ds = run_record.get("deterministic_state") or record.get("deterministic_state") or {}
+        acquisition = ds.get("acquisition") if isinstance(ds, dict) else {}
+        hypothesis = (acquisition or {}).get("target_hypothesis") if isinstance(acquisition, dict) else None
+        if hypothesis is None:
+            calculations = record.get("calculations") if isinstance(record.get("calculations"), dict) else {}
+            hypothesis = calculations.get("target_hypothesis")
+        if not isinstance(hypothesis, dict):
+            raise click.ClickException("no target_hypothesis found in hypotheses JSON")
+        rows = [hypothesis]
+    else:
+        raise click.ClickException("hypotheses JSON must contain a target_hypothesis or list")
+    if not all(isinstance(row, dict) for row in rows):
+        raise click.ClickException("every hypothesis must be a JSON object")
+    return rows
+
+
+@command.group("target", help="Offline 15m/1h/4h midpoint target-before-invalidation tools.")
+def target_group() -> None:
+    """Pure hypothesis construction and outcome scoring; never talks to stores."""
+
+
+@target_group.command("build")
+@click.argument("tape_file", type=click.Path(exists=True, dir_okay=False))
+@click.option("--target", "target_price", required=True,
+              help="target price (quote currency)")
+@click.option("--invalidation", default=None,
+              help="optional opposite-side invalidation price")
+@click.option("--horizon", required=True, type=click.Choice(["15m", "1h", "4h"]))
+@click.option("--symbol", default=None, help="instrument; defaults to the tape's latest symbol")
+@click.option("--venue", default=None, help="venue; defaults to the tape's latest venue")
+def target_build_cmd(tape_file: str, target_price: str, invalidation: str | None,
+                     horizon: str, symbol: str | None, venue: str | None) -> None:
+    """Freeze a first-midpoint-touch hypothesis from a historical/offline tape."""
+    from market_service.microstructure.target_hypothesis import build_target_hypothesis
+
+    events, spans = _tape_from_document(_read_json_document(tape_file))
+    latest = events[-1].current
+    try:
+        result = build_target_hypothesis(
+            events, symbol=symbol or latest.symbol, venue=venue or latest.venue,
+            target_price=target_price, invalidation_price=invalidation,
+            horizon=horizon, degraded_spans=spans,
+        )
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    _emit(result)
+
+
+@target_group.command("score")
+@click.option("--hypotheses", "hypotheses_file", required=True,
+              type=click.Path(exists=True, dir_okay=False),
+              help="target hypothesis JSON, list, or canonical inference record")
+@click.option("--tape", "tape_file", required=True,
+              type=click.Path(exists=True, dir_okay=False),
+              help="later order-book events JSON")
+@click.option("--spans", "spans_file", default=None,
+              type=click.Path(exists=True, dir_okay=False),
+              help="optional degraded-spans JSON list")
+def target_score_cmd(hypotheses_file: str, tape_file: str, spans_file: str | None) -> None:
+    """Score frozen hypotheses offline using later exact midpoint observations."""
+    from market_service.microstructure.target_replay import score_target_history
+
+    hypotheses = _hypotheses_from_document(_read_json_document(hypotheses_file))
+    events, spans = _tape_from_document(_read_json_document(tape_file))
+    if spans_file is not None:
+        spans_doc = _read_json_document(spans_file)
+        spans = spans_doc.get("degraded_spans") if isinstance(spans_doc, dict) else spans_doc
+        if not isinstance(spans, list):
+            raise click.ClickException("spans JSON must be a list or contain degraded_spans")
+    try:
+        result = score_target_history(hypotheses, events, degraded_spans=spans)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    _emit(result)
 
 
 # --------------------------------------------------------------------------

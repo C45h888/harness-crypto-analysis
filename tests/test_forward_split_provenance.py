@@ -114,6 +114,8 @@ def test_bad_and_unresolved_rows_cannot_change_calibration_membership_silently()
 
 def test_probability_scope_and_composition_do_not_promote_another_fits_calibration():
     fit, pairs, _ = _fit_pairs()
+    # Unit fixture: isolate calibration receipt binding from validation rules.
+    fit = replace(fit, status="validated", validation_status="validated")
     assert fit.validation_status == "validated"
     x = _vec(10_000)
     # Simulate a reliability pass; this test checks receipt binding, not reliability.

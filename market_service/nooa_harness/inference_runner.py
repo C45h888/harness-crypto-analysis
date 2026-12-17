@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 from market_service.config import Settings
@@ -134,12 +135,16 @@ async def run_inference_once(
     cannot possibly read data must not cost nine narration turns to find out.
     """
     settings = Settings.from_env()
+    from .live_gate import evaluate_freshness, live_gate_enabled
+
     resolved = Scope.from_settings(settings)
     resolved_symbol = normalize_symbol(symbol) if symbol else resolved.symbol
     resolved_venue = normalize_venue(venue) if venue else resolved.venue
     # Live active set: the poller control key wins when present (a runtime
     # re-point takes effect without restart); env is the fallback.
     live_symbols: tuple[str, ...] | None = None
+    live_snapshot: dict[str, Any] | None = None
+    live_now_ms: int | None = None
     try:
         _probe = RedisRuntimeStore(
             settings.redis_url, settings.redis_key_prefix,
@@ -147,6 +152,19 @@ async def run_inference_once(
         )
         try:
             live_symbols = await _probe.read("poller.active", ids={})
+            if live_gate_enabled(settings):
+                live_now_ms = time.time_ns() // 1_000_000
+                _status = await _probe.read(
+                    "micro.status", ids={"venue": resolved_venue, "symbol": resolved_symbol})
+                _latest = await _probe.read(
+                    "micro.events", ids={"venue": resolved_venue, "symbol": resolved_symbol},
+                    count=1, newest_first=True)
+                if isinstance(_latest, list):
+                    _latest = _latest[0] if _latest else None
+                live_snapshot = {
+                    "status": _status, "latest_event": _latest,
+                    "active_gap": False,
+                }
         finally:
             await _probe.close()
     except Exception:  # noqa: BLE001 — liveness is best-effort here
@@ -199,6 +217,20 @@ async def run_inference_once(
             "venue": resolved_venue,
             "decision": {"source": "none", "reason": "no envelope and not forced"},
         }
+    if live_gate_enabled(settings):
+        _refusal = evaluate_freshness(
+            live_snapshot, now_ms=live_now_ms or time.time_ns() // 1_000_000,
+            quote_max_age_ms=int(getattr(settings, "micro_live_quote_max_age_ms", 10_000)),
+            status_max_age_ms=int(getattr(settings, "micro_live_status_max_age_ms", 20_000)),
+        )
+        if _refusal is not None:
+            log.warning("refusing live cycle for %s/%s: %s", resolved_symbol, resolved_venue, _refusal)
+            return {
+                "status": "refused", "reason": _refusal["reason"],
+                "symbol": resolved_symbol, "venue": resolved_venue,
+                "detail": _refusal,
+                "message": _refusal.get("message") or _refusal["reason"],
+            }
     engine = await _build_engine(
         settings, symbol=resolved_symbol, venue=resolved_venue,
     )

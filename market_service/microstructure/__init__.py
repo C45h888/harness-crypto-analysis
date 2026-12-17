@@ -28,7 +28,7 @@ from .events import (
 from .fitting_common import (
     MIN_DEPTH_BLOCKS, MIN_OBSERVATIONS, PRECISION, SCENARIO_HORIZONS,
     input_hash, reconstruct_events, replay_events_from_payloads,
-    replay_intervals,
+    replay_interval_prefixes, replay_intervals,
 )
 from .fitting_route_a import build_observations, fit_price_impact
 from .fitting_route_b import fit_depth_scaling
@@ -51,6 +51,8 @@ from .microprice import (
 from .tick import TICK_TABLE, TICK_TABLE_VERSION, resolve_tick_size
 from .ofi import DEPTH_ESTIMATOR, OFIAggregator, event_contribution
 from .orderbook import BookGapError, OrderBookReconstructor
+from .target_hypothesis import build_target_hypothesis, positive_price
+from .target_replay import score_target, score_target_history
 
 __all__ = [
     "ABSORPTION_VERSION",
@@ -96,6 +98,7 @@ __all__ = [
     "assemble_forecast_result",
     "build_feature_vector",
     "build_forward_observations",
+    "build_target_hypothesis",
     "build_observations",
     "calibration_report",
     "compare_scenario_paths",
@@ -117,12 +120,16 @@ __all__ = [
     "mid",
     "population_key",
     "predict_distribution",
+    "positive_price",
     "reconstruct_events",
     "replay_agreement",
     "replay_forward_window",
     "replay_events_from_payloads",
     "replay_intervals",
+    "replay_interval_prefixes",
     "resolve_tick_size",
+    "score_target",
+    "score_target_history",
     "skill_decay_report",
     "test_hypothesis",
 ]

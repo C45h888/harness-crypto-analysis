@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from decimal import Decimal, localcontext
 from typing import Any
 
@@ -90,37 +91,72 @@ def replay_events_from_payloads(
     return events, dropped
 
 
+def _degraded_ranges(spans: list[dict[str, Any]] | None) -> list[tuple[int, int]]:
+    """Sorted half-open outage ranges on the exchange's millisecond clock.
+
+    The discontinuity backstop describes a hole *between* observed quotes.
+    Do not retroactively invalidate its left quote when the right one arrives.
+    Capture-state spans instead start at the first known bad instant.
+    """
+    ranges: list[tuple[int, int]] = []
+    for span in spans or ():
+        if span.get("quality") == "exact_feed":
+            continue
+        try:
+            start, end = int(span["start_ts_ms"]), int(span["end_ts_ms"])
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("invalid degraded span timestamps") from exc
+        if end < start:
+            raise ValueError("degraded span ends before it starts")
+        if span.get("quality") == "tape_discontinuity":
+            start += 1
+        if start < end:
+            ranges.append((start, end))
+    return sorted(ranges)
+
+
 def replay_intervals(
     events: list[OrderBookEvent], *, interval_ms: int,
+    degraded_spans: list[dict[str, Any]] | None = None,
 ) -> list[OFIInterval]:
-    """Deterministically re-aggregate events into closed OFI intervals.
+    """Re-aggregate events, keeping the full time grid and explicit quality.
 
-    Pure replay: identical event bytes and interval_ms always produce
-    identical interval rows (and therefore an identical input_hash). The
-    final open interval is flushed so a window ending mid-interval still
-    yields its partial measurement (marked by the aggregator's own logic).
+    Score only ``exact_feed``. Partial edges, empty intervals and every
+    bucket intersecting an outage stay in place so rolling windows cannot
+    silently join observations across a hole.
     """
     from .ofi import OFIAggregator  # avoid circular on module init
 
     aggregator = OFIAggregator(interval_ms)
+    ranges = _degraded_ranges(degraded_spans)
     closed: list[OFIInterval] = []
-    for event in events:
+    for event in sorted(events, key=lambda e: e.current.exchange_ts_ms):
         closed.extend(aggregator.add(event))
     tail = aggregator.flush()
     if tail is not None:
         closed.append(tail)
+    span = 0
+    for index, interval in enumerate(closed):
+        while span < len(ranges) and ranges[span][1] <= interval.start_ts_ms:
+            span += 1
+        if span == len(ranges):
+            break
+        if interval.event_count and ranges[span][0] < interval.end_ts_ms:
+            closed[index] = replace(interval, quality="sequence_gap")
     return closed
 
 
 def replay_interval_prefixes(
     events: list[OrderBookEvent], *, interval_ms: int,
+    degraded_spans: list[dict[str, Any]] | None = None,
 ) -> list[tuple[Decimal, Decimal] | None]:
     """Return each event's as-of (OFI, mean depth) in its aligned interval.
 
     Accumulate the same transition contributions and best-quote depth samples
     as closed interval replay, starting with the first in-window event of each
-    bucket. A degraded source event supplies no sample and resets the prefix;
-    the next exact event starts a new prefix even within the same bucket.
+    bucket. A degraded source event or outage supplies no sample and resets
+    the prefix, even if no event arrived inside the outage. The next exact
+    event starts a new prefix even within the same bucket.
     Later exchange timestamps never enter an earlier feature; ties are processed
     in tape order. Results are aligned to the original event order.
     """
@@ -131,11 +167,19 @@ def replay_interval_prefixes(
     current_bucket: int | None = None
     ofi = depth_sum = zero
     count = 0
+    ranges = _degraded_ranges(degraded_spans)
+    span = 0
     ordered = sorted(enumerate(events), key=lambda item: item[1].current.exchange_ts_ms)
     for index, event in ordered:
-        bucket = event.current.exchange_ts_ms // interval_ms
-        exact = event.source_quality == "exact_feed"
-        if bucket != current_bucket or not exact:
+        ts = event.current.exchange_ts_ms
+        bucket = ts // interval_ms
+        crossed_gap = False
+        while span < len(ranges) and ranges[span][1] <= ts:
+            crossed_gap = True
+            span += 1
+        in_gap = span < len(ranges) and ranges[span][0] <= ts
+        exact = event.source_quality == "exact_feed" and not in_gap
+        if bucket != current_bucket or crossed_gap or not exact:
             current_bucket = bucket
             ofi = depth_sum = zero
             count = 0
@@ -161,14 +205,16 @@ def reconstruct_events(
     guarantee and is used when the raw delta stream is retained.
     """
     from .contracts import DepthDelta
-    from .orderbook import BookGapError, OrderBookReconstructor
+    from .orderbook import OrderBookReconstructor
 
     reconstructor = OrderBookReconstructor(symbol, venue)
-    reconstructor.bootstrap(snapshot, received_ts_ms=received_ts_ms)
+    cut = reconstructor.bootstrap(snapshot, received_ts_ms=received_ts_ms)
     events: list[OrderBookEvent] = []
     for payload in delta_payloads:
         delta = DepthDelta.from_dict(payload)
-        event = reconstructor.apply(delta)  # BookGapError propagates to the caller
+        # Stale frames do not consume the splice. The first advancing frame
+        # does, even if it moves no best quote and emits no event.
+        event = reconstructor.apply(delta, bridging=reconstructor.last_update_id == cut.update_id)
         if event is not None:
             events.append(event)
     return events

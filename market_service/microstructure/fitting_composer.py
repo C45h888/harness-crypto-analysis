@@ -223,10 +223,16 @@ def evaluate_scenario(
                 f"(need ≥{MIN_SCENARIO_WINDOWS}, {degraded} degraded excluded)"
             )
         total = Decimal(len(usable))
-        if direction == "up":
-            hits = sum(1 for s in usable if s >= required)
-        else:
-            hits = sum(1 for s in usable if s <= required)
+
+        def _hits(beta: Decimal, sums: list[Decimal]) -> int:
+            """Count predicted moves that reach the target, including beta < 0."""
+            return sum(
+                (drift + beta * s >= delta_req) if direction == "up"
+                else (drift + beta * s <= delta_req)
+                for s in sums
+            )
+
+        hits = _hits(price_fit.beta, usable)
         exceedance = Decimal(hits) / total
         # Band: requirement + exceedance at each β±1.96·SE edge.
         required_range: list[str] | None = None
@@ -237,14 +243,18 @@ def evaluate_scenario(
             edges: list[Decimal] = []
             for beta_edge in (price_fit.beta - half, price_fit.beta + half):
                 req_edge = _scenario_required_ofi(delta_req, drift, beta_edge)
-                if req_edge is not None:
+                # A confidence interval that straddles beta=0 has no finite
+                # one-sided flow requirement: the direction itself is unknown.
+                if req_edge is not None and beta_edge * price_fit.beta > 0:
                     edges.append(req_edge)
             if len(edges) == 2:
                 lo, hi = (edges[0], edges[1]) if edges[0] <= edges[1] else (edges[1], edges[0])
                 required_range = [_s(lo), _s(hi)]
-                exc_lo = sum(1 for s in usable if (s >= lo if direction == "up" else s <= lo))
-                exc_hi = sum(1 for s in usable if (s >= hi if direction == "up" else s <= hi))
-                exceedance_range = [_s(Decimal(exc_lo) / total), _s(Decimal(exc_hi) / total)]
+                edge_rates = sorted(
+                    Decimal(_hits(beta_edge, usable)) / total
+                    for beta_edge in (price_fit.beta - half, price_fit.beta + half)
+                )
+                exceedance_range = [_s(edge_rates[0]), _s(edge_rates[1])]
             else:
                 band_note = "band edge crosses β=0: requirement range undefined on one side"
         else:
@@ -260,8 +270,7 @@ def evaluate_scenario(
                 beta_implied = depth_fit.c * (-depth_fit.lambda_ * ad.ln()).exp()
                 required_b = _scenario_required_ofi(delta_req, drift, beta_implied)
                 if required_b is not None:
-                    hits_b = sum(1 for s in usable
-                                 if (s >= required_b if direction == "up" else s <= required_b))
+                    hits_b = _hits(beta_implied, usable)
                     route_b = {
                         "status": "derived_ok",
                         "beta_implied": _s(beta_implied),

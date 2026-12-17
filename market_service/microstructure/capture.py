@@ -145,6 +145,9 @@ class BinanceSpotDepthCapture:
     _BACKOFF_MIN_MS = 500
     _BACKOFF_MAX_MS = 5_000
     _BACKOFF_SUCCESSES_TO_RESET = 100
+    # Leave one second of headroom for the slowest supported frame cadence.
+    # A stall must not generate fresh-looking heartbeats on a separate timer.
+    _STATUS_HEARTBEAT_S = 4.0
 
     def __init__(self, settings: MicrostructureSettings):
         self.settings = settings
@@ -164,6 +167,7 @@ class BinanceSpotDepthCapture:
         self._book: OrderBookReconstructor | None = None
         self._aggregator = OFIAggregator(settings.interval_seconds * 1_000)
         self._last_written_status_state: str | None = None
+        self._last_status_at: float | None = None
         # Observational mirror only: the capture state machine above remains
         # the sole owner of capture liveness. Built lazily so a capture
         # process with no DATABASE_URL never opens a PG pool it cannot use.
@@ -341,13 +345,16 @@ class BinanceSpotDepthCapture:
             await self._status("running")
             async for message in ws:
                 if message.type != aiohttp.WSMsgType.TEXT:
-                    if message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                        raise ConnectionError("Binance depth websocket closed")
+                    if message.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING,
+                                        aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
                     continue
                 delta = self._decode_delta(message.data)
                 if delta is not None:
                     await self._apply_and_publish(delta)
-                    self._record_success()
+            # aiohttp normally ends iteration on CLOSE without yielding it.
+            # Take the same discard / status / backoff path as a transport fault.
+            raise ConnectionError("Binance depth websocket closed")
 
     async def _receive_delta(self, ws: aiohttp.ClientWebSocketResponse) -> DepthDelta | None:
         message = await ws.receive()
@@ -364,6 +371,8 @@ class BinanceSpotDepthCapture:
             return None
         received = int(time.time() * 1000)
         delta = DepthDelta.from_binance(payload, venue=self.settings.venue, received_ts_ms=received)
+        if delta.symbol != self.settings.symbol:
+            raise ValueError("depth frame belongs to a different instrument")
         self.messages += 1
         return delta
 
@@ -383,13 +392,9 @@ class BinanceSpotDepthCapture:
           2. Read deltas from the socket. Skip anything fully inside the
              snapshot (``final_update_id <= snapshot_id`` — already
              reflected in the snapshot state, kept only in the raw ledger).
-          3. The first delta whose range extends past the snapshot id is the
-             BRIDGE — Binance guarantees contiguity, so it must straddle
-             ``snapshot_id + 1`` (``first_update_id <= snapshot_id + 1``).
-             Apply it as the bridge; the book is now live. If instead it
-             starts past the bridge point (``first > snapshot_id + 1``) the
-             stream raced ahead of our snapshot — the bridge was lost and we
-             retry with a FRESH snapshot.
+          3. The first advancing delta must bridge the snapshot (S):
+             futures require ``pu <= S < u``; spot requires ``U <= S+1 <= u``.
+             Retry with a fresh snapshot if this bridge was lost.
 
         Retries are bounded by ``bootstrap_retries``; exhausting them raises
         BookGapError (which the reconnect loop handles).
@@ -426,28 +431,10 @@ class BinanceSpotDepthCapture:
                     await self.store.publish("micro.raw", delta.to_dict(), ids={"venue": self.settings.venue, "symbol": self.settings.symbol}, maxlen=self.settings.stream_maxlen)
                     continue
                 if self.settings.venue == "futures":
-                    # Futures frames are non-contiguous in ID space; the
-                    # bridge is the first frame that STRADDLES the snapshot:
-                    # its ``pu`` (prev frame's final u) is at-or-before the
-                    # snapshot AND its own range extends at-or-past it
-                    # (pu <= S <= u). The frame's absolute-quantity levels
-                    # are the complete state as of ``u`` — applying it
-                    # makes the local book live. A frame whose pu <= S but
-                    # whose OWN u <= S is STILL fully inside the snapshot
-                    # (its levels predate the snapshot state) and must be
-                    # skipped like a spot inside-frame, NOT bridged.
+                    # The frame already advances past S. Its predecessor
+                    # must lie on or before the cut; futures U need not be S+1.
                     pu = delta.previous_update_id
-                    if pu is not None and delta.final_update_id <= snapshot_id:
-                        # Actually fully inside snapshot; keep raw only.
-                        await self.store.publish("micro.raw", delta.to_dict(), ids={"venue": self.settings.venue, "symbol": self.settings.symbol}, maxlen=self.settings.stream_maxlen)
-                        continue
-                    bridge_ok = (
-                        pu is not None
-                        and pu <= snapshot_id
-                        and delta.final_update_id > snapshot_id
-                    )
-                    if not bridge_ok:
-                        # pu > S: the stream head raced past the snapshot.
+                    if pu is None or not 0 <= pu <= snapshot_id:
                         bridge_lost = True
                         break
                 else:
@@ -455,7 +442,6 @@ class BinanceSpotDepthCapture:
                     if delta.first_update_id > snapshot_id + 1:
                         bridge_lost = True
                         break
-                    bridge_ok = True
                 # Bridge: the straddling delta. Applying it makes the
                 # local book continuous with the live stream.
                 log.info(
@@ -465,7 +451,6 @@ class BinanceSpotDepthCapture:
                     delta.previous_update_id,
                 )
                 await self._apply_and_publish(delta, bridging=True)
-                self._record_success()
                 head_velocity_ids_per_sec = (
                     max(0, self._book.last_update_id - snapshot_id)
                     / max(0.001, time.monotonic() - t0)
@@ -501,14 +486,16 @@ class BinanceSpotDepthCapture:
         await self.store.publish("micro.raw", delta.to_dict(), ids={"venue": self.settings.venue, "symbol": self.settings.symbol}, maxlen=self.settings.stream_maxlen)
         if self._book is None:
             return
+        previous_id = self._book.last_update_id
         try:
             event = self._book.apply(delta, bridging=bridging)
         except BookGapError:
             self.gaps += 1
+            self._aggregator.discard()
             await self._status("gap", error="depth sequence gap")
             raise
-        # BookGapError doesn't fire → clean delta: feed the backoff
-        # success counter so the gap-adaptive backoff can come back down.
+        if self._book.last_update_id == previous_id:
+            return  # A duplicate is raw evidence, not a liveness heartbeat.
         self._record_success()
         quote = self._book.last_quote
         if quote is not None:
@@ -519,10 +506,12 @@ class BinanceSpotDepthCapture:
             for interval in self._aggregator.add(event):
                 self.intervals += 1
                 await self.store.publish("micro.ofi", interval.to_dict(), ids={"venue": self.settings.venue, "symbol": self.settings.symbol}, maxlen=self.settings.stream_maxlen)
-        if self.messages % 100 == 0:
+        if not bridging and (self._last_status_at is None
+                             or time.monotonic() - self._last_status_at >= self._STATUS_HEARTBEAT_S):
             await self._status("running")
 
     async def _status(self, state: str, *, error: str | None = None) -> None:
+        now = time.monotonic()
         payload: dict[str, Any] = {
             "schema_version": MICROSTRUCTURE_SCHEMA_VERSION,
             "symbol": self.settings.symbol,
@@ -543,6 +532,7 @@ class BinanceSpotDepthCapture:
             "error": error,
         }
         await self.store.publish("micro.status", payload, ids={"venue": self.settings.venue, "symbol": self.settings.symbol})
+        self._last_status_at = now
         # Event-driven status ledger: append ONE entry only on a state
         # transition (running -> gap -> reconnecting -> running ...). The
         # wake worker blocks on this stream to fire capture-recovery wakes

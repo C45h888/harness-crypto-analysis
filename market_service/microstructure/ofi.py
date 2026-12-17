@@ -44,7 +44,12 @@ def event_contribution(previous: BestQuoteState, current: BestQuoteState) -> Dec
 
 
 class OFIAggregator:
-    """Aggregate valid best-quote events into fixed half-open time intervals."""
+    """Aggregate half-open buckets, retaining incomplete measurements for audit.
+
+    Only a whole bucket with uninterrupted exact observations is scoreable.
+    A new stream or reset cannot establish the unobserved part of its first
+    bucket; a manual flush cannot establish the remainder of the last one.
+    """
 
     def __init__(self, interval_ms: int):
         if interval_ms <= 0:
@@ -54,6 +59,7 @@ class OFIAggregator:
         self._symbol: str | None = None
         self._venue: str | None = None
         self._events: list[OrderBookEvent] = []
+        self._partial_start = False
 
     def add(self, event: OrderBookEvent) -> list[OFIInterval]:
         ts = event.current.exchange_ts_ms
@@ -62,8 +68,11 @@ class OFIAggregator:
         start = (ts // self.interval_ms) * self.interval_ms
         if self._start is None:
             self._start, self._symbol, self._venue = start, event.current.symbol, event.current.venue
+            self._partial_start = ts != start
         if (self._symbol, self._venue) != (event.current.symbol, event.current.venue):
             raise ValueError("one aggregator accepts one symbol and venue")
+        if start < self._start:
+            raise ValueError("event belongs to an already closed interval")
         completed: list[OFIInterval] = []
         while start > self._start:
             completed.append(self._close(self._start, self._start + self.interval_ms))
@@ -72,9 +81,10 @@ class OFIAggregator:
         return completed
 
     def flush(self) -> OFIInterval | None:
+        """Return the partial tail, never a fabricated closed measurement."""
         if self._start is None:
             return None
-        result = self._close(self._start, self._start + self.interval_ms)
+        result = self._close(self._start, self._start + self.interval_ms, partial=True)
         self._start += self.interval_ms
         return result
 
@@ -84,9 +94,12 @@ class OFIAggregator:
         self._symbol = None
         self._venue = None
         self._events = []
+        self._partial_start = False
 
-    def _close(self, start: int, end: int) -> OFIInterval:
+    def _close(self, start: int, end: int, *, partial: bool = False) -> OFIInterval:
         events, self._events = self._events, []
+        partial = partial or self._partial_start
+        self._partial_start = False
         if not events:
             return OFIInterval(
                 symbol=self._symbol or "", venue=self._venue or "", start_ts_ms=start,
@@ -96,6 +109,9 @@ class OFIAggregator:
             )
         depths = [_event_depth(e) for e in events]
         first_prev, last_curr = events[0].previous, events[-1].current
+        quality = "partial" if partial else "exact_feed"
+        if any(e.source_quality != "exact_feed" for e in events):
+            quality = "sequence_gap"
         return OFIInterval(
             symbol=self._symbol or "", venue=self._venue or "", start_ts_ms=start,
             end_ts_ms=end, event_count=len(events),
@@ -103,7 +119,7 @@ class OFIAggregator:
             average_depth=sum(depths, Decimal(0)) / Decimal(len(depths)),
             first_update_id=events[0].current.update_id,
             last_update_id=events[-1].current.update_id,
-            quality="exact_feed",
+            quality=quality,
             mid_start=_mid(first_prev),
             mid_end=_mid(last_curr),
             depth_estimator=DEPTH_ESTIMATOR,

@@ -141,6 +141,11 @@ class Settings:
     # time retention. Spec §1.3: 20 000 entries ≈ 28h at 5s cadence.
     redis_raw_guardrail_maxlen: int = 20_000
     venue: str = "futures"
+    # Live OO cycles require a fresh, running capture snapshot. Historical
+    # replay utilities remain usable without these gates.
+    micro_live_gate: bool = True
+    micro_live_quote_max_age_ms: int = 10_000
+    micro_live_status_max_age_ms: int = 20_000
     wall_scorecard_weights: dict[str, float] = field(default_factory=lambda: {
         # Each weight scales the corresponding factor's raw contribution
         # (0 / 1 / 2 from the legacy ladder). Default weight 1.0
@@ -231,6 +236,10 @@ class Settings:
             poll_seconds=_positive_int("POLL_SECONDS", 5),
             flow_window_seconds=_positive_int("FLOW_WINDOW_SECONDS", 300),
             depth_levels=default_depth_levels(),
+            micro_live_gate=os.getenv("MICRO_LIVE_GATE", "1").strip().lower() in (
+                "1", "true", "yes", "on"),
+            micro_live_quote_max_age_ms=_positive_int("MICRO_LIVE_QUOTE_MAX_AGE_MS", 10_000),
+            micro_live_status_max_age_ms=_positive_int("MICRO_LIVE_STATUS_MAX_AGE_MS", 20_000),
             wall_tier_config=tier_config,
             wall_scorecard_weights=scorecard_weights,
         )

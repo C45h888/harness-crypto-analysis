@@ -33,7 +33,7 @@ import bisect
 import hashlib
 import json
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Iterable
 
 from .contracts import (
@@ -61,8 +61,14 @@ from market_service.runtime.horizons import NATIVE_HORIZON_ORDER
 FORWARD_HORIZONS_MS: tuple[int, ...] = NATIVE_HORIZON_ORDER
 MIN_OOS_OBSERVATIONS = 30
 OOS_SPLIT_METHOD = "time-ordered-70/30-purged-by-label-end-v1"
-FORWARD_SCENARIO_VERSION = "fwd-scenario-v1"
+FORWARD_SCENARIO_VERSION = "fwd-scenario-v2"
 FORWARD_BUCKET_MS = 10_000
+
+# Unit-free tolerance after centering and scaling. Quote features are derived
+# at finite Decimal precision, so algebraic identities such as dmu = spread *
+# OBI / 2 on a fixed-spread tape are not necessarily *exact* digit for digit.
+_RANK_TOL = Decimal("1e-8")
+_SOLVER = "centered-scaled-reorthogonalized-qr-v1"
 
 # The xt-v2 wire shape is unchanged. The OFI/AD definitions distinguish an
 # event-time prefix (reset on source degradation) from the old closed bucket;
@@ -323,33 +329,110 @@ def _forward_input_hash(symbol: str, venue: str, horizon_ms: int,
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _dot(a: list[Decimal], b: list[Decimal]) -> Decimal:
+    return sum((v * w for v, w in zip(a, b, strict=True)), Decimal(0))
+
+
+@dataclass(frozen=True)
+class _RankedOLS:
+    active: list[int]
+    beta: list[Decimal]
+    inverse: list[list[Decimal]]
+    basis: list[list[Decimal]]
+    dependencies: list[list[Decimal]]
+    leverage_limit: Decimal
+
+    def diagnostics(self, columns: list[str], y: list[Decimal]) -> dict[str, Any]:
+        # Both matrices act on [1, *feature_keys], *including* dropped columns.
+        # Persist only O(k²) information, never the tape or the n-by-k Q matrix.
+        def encode(matrix: list[list[Decimal]]) -> list[list[str]]:
+            return [[str(v) for v in row] for row in matrix]
+
+        return {
+            "solver": _SOLVER, "rank": len(self.active), "rank_tolerance": str(_RANK_TOL),
+            "dropped_features": [name for i, name in enumerate(columns) if i not in self.active],
+            "support_basis": encode(self.basis), "support_constraints": encode(self.dependencies),
+            "leverage_limit": str(self.leverage_limit), "max_abs_target_ticks": str(max(map(abs, y))),
+        }
+
+
+def _ranked_ols(X: list[list[Decimal]], y: list[Decimal]) -> _RankedOLS | None:
+    """Small deterministic QR, in fixed feature order, with a second MGS pass.
+
+    Track each orthonormal column q as X @ t in original units. For retained
+    columns Q = X_active @ T, so beta = T Q' y and (X'X)^-1 = T T'. Rejected
+    directions give constraints on future x, **not** assumed zero coefficients
+    for arbitrary extrapolations. Never form the ill-conditioned normal equations.
+    """
+    n = len(y)
+    if not X or n != len(X) or not X[0]:
+        return None
+    k = len(X[0])
+    if any(len(row) != k for row in X):
+        return None
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        intercept = all(row[0] == 1 for row in X)
+        active: list[int] = []
+        orthogonal: list[list[Decimal]] = []
+        basis: list[list[Decimal]] = []
+        dependencies: list[list[Decimal]] = []
+        scales: list[Decimal] = []
+        for j in range(k):
+            col = [row[j] for row in X]
+            weights = [Decimal(0)] * k
+            weights[j] = Decimal(1)
+            center = sum(col, Decimal(0)) / n if intercept and j else Decimal(0)
+            if center:
+                weights[0] = -center
+                col = [v - center for v in col]
+            norm = _dot(col, col).sqrt()
+            scales.append(norm)
+            if norm <= _RANK_TOL * abs(center) * Decimal(n).sqrt():
+                # Includes an all-zero column and a numeric constant with
+                # different wire spellings (e.g. "1" and "1.00").
+                size = abs(center) or Decimal(1)
+                dependencies.append([v / size for v in weights])
+                continue
+            col = [v / norm for v in col]
+            weights = [v / norm for v in weights]
+            for _ in range(2):
+                for q, t in zip(orthogonal, basis):
+                    projection = _dot(q, col)
+                    col = [v - projection * u for v, u in zip(col, q)]
+                    weights = [v - projection * u for v, u in zip(weights, t)]
+            residual_norm = _dot(col, col).sqrt()
+            # Also reject directions that amplify a chain of near-dependencies.
+            start = 1 if intercept and j else 0
+            amplification = max(abs(weights[i]) * scales[i] for i in range(start, j + 1))
+            if residual_norm <= _RANK_TOL * amplification:
+                dependencies.append([v / amplification for v in weights])
+                continue
+            active.append(j)
+            orthogonal.append([v / residual_norm for v in col])
+            basis.append([v / residual_norm for v in weights])
+
+        if not active:
+            return None
+        qty = [_dot(q, y) for q in orthogonal]
+        transform = [[t[i] for t in basis] for i in active]
+        beta = [_dot(row, qty) for row in transform]
+        inverse = [[_dot(a, b) for b in transform] for a in transform]
+        max_leverage = max(sum(v * v for v in row) for row in zip(*orthogonal))
+        # Do not extrapolate more than twice the most extreme fitted leverage,
+        # or beyond unit leverage. The small tolerance covers Decimal roundoff.
+        limit = min(Decimal(1), 2 * max_leverage) + _RANK_TOL
+        return _RankedOLS(active, beta, inverse, basis, dependencies, limit)
+
+
 def _solve_ols(
     X: list[list[Decimal]], y: list[Decimal],
 ) -> tuple[list[Decimal], list[list[Decimal]]] | None:
-    """Solve a small OLS system and return coefficients plus (X'X)^-1."""
-    n = len(y)
-    if not X or n == 0:
+    """Strict full-rank OLS. A rank-deficient design has no inverse."""
+    solved = _ranked_ols(X, y)
+    if solved is None or len(solved.active) != len(X[0]):
         return None
-    k = len(X[0])
-    if n < k:
-        return None
-    xtx = [[sum(X[i][a] * X[i][b] for i in range(n))
-             for b in range(k)] for a in range(k)]
-    xty = [sum(X[i][a] * y[i] for i in range(n)) for a in range(k)]
-    aug = [row[:] + [xty[a]] for a, row in enumerate(xtx)]
-    for col in range(k):
-        pivot = max(range(col, k), key=lambda r: abs(aug[r][col]))
-        if aug[pivot][col] == 0:
-            return None
-        aug[col], aug[pivot] = aug[pivot], aug[col]
-        pivot_value = aug[col][col]
-        aug[col] = [v / pivot_value for v in aug[col]]
-        for r in range(k):
-            if r == col or aug[r][col] == 0:
-                continue
-            factor = aug[r][col]
-            aug[r] = [rv - factor * cv for rv, cv in zip(aug[r], aug[col])]
-    return [aug[a][k] for a in range(k)], [row[:k] for row in aug]
+    return solved.beta, solved.inverse
 
 
 def _ols_diagnostics(
@@ -366,16 +449,11 @@ def _ols_diagnostics(
     ssr = sum(value ** 2 for value in residuals)
     r2 = (Decimal(1) - ssr / sst) if sst != 0 else None
     resid_std = (ssr / Decimal(max(n - k, 1))).sqrt() if n > k else None
-    meat = [[sum((residuals[i] ** 2) * X[i][a] * X[i][b]
-                 for i in range(n)) for b in range(k)] for a in range(k)]
-    stderr: list[Decimal | None] = []
-    for j in range(k):
-        try:
-            variance = sum(inverse[j][a] * meat[a][b] * inverse[j][b]
-                           for a in range(k) for b in range(k))
-            stderr.append(variance.sqrt() if variance >= 0 else None)
-        except Exception:
-            stderr.append(None)
+    # HC0 diagonal = sum_i (e_i * [(X'X)^-1 x_i]_j)^2. Squaring each
+    # influence before summing avoids cancellation in the sandwich product.
+    # No residual degrees of freedom means no usable uncertainty estimate.
+    stderr = [sum((_dot(row, x) * e) ** 2 for x, e in zip(X, residuals)).sqrt()
+              if n > k else None for row in inverse]
     order = sorted(range(n), key=lambda i: abs(yhat[i] - ybar))
     half = n // 2
     low = sum(residuals[i] ** 2 for i in order[:half]) / Decimal(max(half, 1))
@@ -400,6 +478,42 @@ def _prediction_metrics(actual: list[Decimal], predicted: list[Decimal],
         "mae": sum(abs(e) for e in errors) / Decimal(len(errors)),
         "rmse": (sse / Decimal(len(errors))).sqrt(),
     }
+
+
+def _supported(row: list[Decimal], basis: list[list[Decimal]],
+               dependencies: list[list[Decimal]], limit: Decimal) -> bool:
+    """The live vector must lie on the fitted subspace and within its leverage support."""
+    return (all(abs(_dot(row, null)) <= _RANK_TOL for null in dependencies)
+            and sum(_dot(row, t) ** 2 for t in basis) <= limit)
+
+
+def _disjoint_indices(rows: list[ForwardObservation], horizon_ms: int) -> list[int]:
+    """Greedy, outcome-blind non-overlapping subset; not a claim of independence."""
+    indices = []
+    end = -1
+    for i, pair in enumerate(rows):
+        if pair.x.ts_ms >= end:
+            indices.append(i)
+            end = pair.resolved_target_ts_ms[horizon_ms]
+    return indices
+
+
+def _beats_benchmarks(actual: list[Decimal], predicted: list[Decimal],
+                      ofi: list[Decimal], train_mean: Decimal) -> bool:
+    """Strict MAE and squared-error gains; numerical ties are not evidence of skill."""
+    if not actual or not ofi:
+        return False
+    def losses(forecast: list[Decimal]) -> tuple[Decimal, Decimal]:
+        errors = [a - p for a, p in zip(actual, forecast, strict=True)]
+        return sum(map(abs, errors)), _dot(errors, errors)
+
+    mae, sse = losses(predicted)
+    margin = Decimal(1) - Decimal("1e-12")
+    for baseline in (ofi, [Decimal(0)] * len(actual)):
+        base_mae, base_sse = losses(baseline)
+        if mae >= base_mae * margin or sse >= base_sse * margin:
+            return False
+    return sse < sum((a - train_mean) ** 2 for a in actual) * margin
 
 
 # ---------------------------------------------------------------------------
@@ -587,20 +701,10 @@ def fit_forward_ols(
             oos_cut=split.cut, oos_cutoff_ts_ms=split.cutoff_ts_ms,
             n_train_purged=split.n_train_purged, n_train_unresolved=split.n_train_unresolved,
             n_oos_unresolved=split.n_oos_unresolved,
+            numerical_diagnostics=model_meta.get("numerical_diagnostics", {}),
         )
 
     keys = list(requested_keys)
-    # Drop zero-variance columns (constant fields are collinear with the
-    # intercept and would singularize the normal equations). Dropped keys
-    # are simply absent from betas/stderr — documented, never imputed.
-    if usable:
-        kept: list[str] = []
-        for k in keys:
-            vals = [p.x.fields.get(k) for p in usable]
-            if all(v == vals[0] for v in vals):
-                continue
-            kept.append(k)
-        keys = kept
     with localcontext() as ctx:
         ctx.prec = PRECISION
         if len(usable) < 2:
@@ -611,49 +715,52 @@ def fit_forward_ols(
         X = [[Decimal(1), *(Decimal(p.x.fields[k]) for k in keys)] for p in kept]
         y = [Decimal(p.y_ticks[horizon_ms]) for p in kept]
         n = len(y)
-        if not keys:
-            # Intercept-only null model: estimable but carries no feature
-            # information — must not wear validated/provisional.
-            with localcontext() as ctx:
-                ctx.prec = PRECISION
-                ybar0 = sum(y, Decimal(0)) / Decimal(n)
-            return _make({"intercept": ybar0}, {"intercept": None},
-                          None, None, False, None, {}, "insufficient", n), kept
-        solved = _solve_ols(X, y)
-        if solved is None:
-            return _make({c: Decimal(0) for c in cols}, {c: None for c in cols},
+        solved = _ranked_ols(X, y)
+        if solved is None or len(solved.active) < 2 or n <= len(solved.active):
+            # The intercept-only null model has no feature information. A
+            # saturated model cannot support a residual distribution either.
+            return _make({"intercept": sum(y, Decimal(0)) / n}, {"intercept": None},
                           None, None, False, None, {}, "insufficient", n), kept
 
-        beta, inverse = solved
-        full_stats = _ols_diagnostics(X, y, beta, inverse)
-        betas = dict(zip(cols, beta))
-        se = dict(zip(cols, full_stats["stderr"]))
+        diagnostics = solved.diagnostics(cols, y)
+        model_meta["numerical_diagnostics"] = diagnostics
+        full_design = [[row[i] for i in solved.active] for row in X]
+        full_stats = _ols_diagnostics(full_design, y, solved.beta, solved.inverse)
+        active_cols = [cols[i] for i in solved.active]
+        betas = dict(zip(active_cols, solved.beta))
+        se = dict(zip(active_cols, full_stats["stderr"]))
         r2 = full_stats["r2"]
         resid_std = full_stats["resid_std"]
         hetero = bool(full_stats["hetero"])
 
-        # Train-only column selection: a feature varying only in the holdout
-        # must not make the purged training design singular.
+        # Rank, centering and scaling for validation come from training only.
         train_X = [X[i] for i in split.train]
         train_y = [y[i] for i in split.train]
         test_X = [X[i] for i in split.test]
         test_y = [y[i] for i in split.test]
-        active = [0] + [j for j in range(1, len(cols))
-                        if train_X and any(row[j] != train_X[0][j] for row in train_X)]
-        train_design = [[row[j] for j in active] for row in train_X]
-        train_solved = _solve_ols(train_design, train_y) if len(active) > 1 else None
+        disjoint = _disjoint_indices([kept[i] for i in split.test], horizon_ms)
+        diagnostics["n_oos_nonoverlapping"] = len(disjoint)
+        train_solved = _ranked_ols(train_X, train_y)
+        train_mean = sum(train_y, Decimal(0)) / len(train_y) if train_y else Decimal(0)
+        test_hat: list[Decimal] = []
+        baseline_hat: list[Decimal] = []
         oos: Decimal | None = None
         oos_metrics: dict[str, Decimal | None] = {"r2": None, "mae": None, "rmse": None}
         train_stats: dict[str, Any] | None = None
-        if train_solved is not None:
-            train_beta, train_inverse = train_solved
-            train_stats = _ols_diagnostics(train_design, train_y, train_beta, train_inverse)
-            train_mean = sum(train_y, Decimal(0)) / Decimal(len(train_y))
-            test_hat = [sum(b * row[j] for b, j in zip(train_beta, active)) for row in test_X]
+        if train_solved is not None and 1 < len(train_solved.active) < len(train_y):
+            active = train_solved.active
+            train_design = [[row[j] for j in active] for row in train_X]
+            train_stats = _ols_diagnostics(train_design, train_y, train_solved.beta, train_solved.inverse)
+            test_hat = [_dot(train_solved.beta, [row[j] for j in active]) for row in test_X]
             oos_metrics = _prediction_metrics(test_y, test_hat, train_mean)
             oos = oos_metrics["r2"]
-            model_meta["oos_betas"] = {cols[j]: b for j, b in zip(active, train_beta)}
+            model_meta["oos_betas"] = {cols[j]: b for j, b in zip(active, train_solved.beta)}
             model_meta["oos_resid_std"] = train_stats["resid_std"]
+            diagnostics["train_rank"] = len(active)
+            diagnostics["n_oos_unsupported"] = sum(
+                not _supported(row, train_solved.basis, train_solved.dependencies, train_solved.leverage_limit)
+                for row in test_X
+            )
         model_meta["train_r2"] = train_stats["r2"] if train_stats else None
         model_meta["oos_r2"] = oos_metrics["r2"]
         model_meta["oos_mae"] = oos_metrics["mae"]
@@ -668,10 +775,9 @@ def fit_forward_ols(
             baseline_train = _solve_ols(baseline_train_X, train_y)
             if baseline_train is not None:
                 baseline_beta, _baseline_inverse = baseline_train
-                baseline_mean = sum(train_y, Decimal(0)) / Decimal(len(train_y))
                 baseline_hat = [sum(b * v for b, v in zip(baseline_beta, row))
                                 for row in baseline_test_X]
-                baseline_oos = _prediction_metrics(test_y, baseline_hat, baseline_mean)
+                baseline_oos = _prediction_metrics(test_y, baseline_hat, train_mean)
                 comp = {
                     "beta_ofi": format(baseline_beta[1], "f"),
                     "n": str(len(train_y) + len(test_y)),
@@ -682,6 +788,10 @@ def fit_forward_ols(
                 }
         model_meta["baseline_oos_r2"] = baseline_oos["r2"]
         model_meta["baseline_oos_mae"] = baseline_oos["mae"]
+        if train_y and test_y:
+            no_change = _prediction_metrics(test_y, [Decimal(0)] * len(test_y), train_mean)
+            comp.update({f"no_change_oos_{k}": format(v, "f")
+                         for k, v in no_change.items() if v is not None})
 
         if n < min_observations:
             status = "insufficient"
@@ -689,19 +799,27 @@ def fit_forward_ols(
             model_meta["validation_status"] = "unvalidated"
         else:
             model_meta["estimation_status"] = "fitted"
-            enough_oos = len(test_y) >= min_oos_observations
+            enough_oos = len(disjoint) >= min_oos_observations
             enough_train = len(train_y) >= min_observations
-            positive_skill = oos is not None and oos > 0
-            baseline_available = baseline_oos["r2"] is not None
             if not enough_oos or oos is None or not enough_train:
                 model_meta["validation_status"] = "unvalidated"
-            elif positive_skill and baseline_available and not train_stats["hetero"]:
-                model_meta["validation_status"] = "validated"
             else:
-                model_meta["validation_status"] = "provisional"
+                # Report scores on the complete original holdout. Do not
+                # promote a model on the strength of overlapping labels alone.
+                beats_both = (_beats_benchmarks(test_y, test_hat, baseline_hat, train_mean)
+                              and _beats_benchmarks([test_y[i] for i in disjoint],
+                                                    [test_hat[i] for i in disjoint],
+                                                    [baseline_hat[i] for i in disjoint], train_mean))
+                diagnostics["beats_ofi_and_no_change"] = beats_both
+                supported = (train_solved is not None and train_solved.active == solved.active
+                             and diagnostics.get("n_oos_unsupported") == 0)
+                validated = (beats_both and supported and train_stats is not None
+                             and not train_stats["hetero"] and not hetero)
+                model_meta["validation_status"] = "validated" if validated else "provisional"
             status = ("validated" if model_meta["validation_status"] == "validated"
                       else "provisional")
-            model_meta["probability_status"] = "model_implied"
+            # A fit alone does not provide a threshold-specific reliability report.
+            model_meta["probability_status"] = "not_requested"
         return _make(betas, se, r2, resid_std, hetero, oos, comp, status, n), kept
 
 
@@ -747,7 +865,36 @@ def predict_distribution(
                         f"feature definition mismatch for {key}: "
                         f"fit={expected_def!r}, vector={actual_def!r}"
                     )
+    if theta_ticks is not None and isinstance(theta_ticks, float):
+        raise TypeError("theta_ticks must be Decimal, not float")
     threshold = theta_ticks if theta_ticks is not None else Decimal(0)
+    if not threshold.is_finite():
+        raise ValueError("theta_ticks must be finite")
+    diagnostic = fit.numerical_diagnostics or {}
+    version_ok = (fit.model_version == FORWARD_MODEL_VERSION
+                  or (bool(fit.bridge)
+                      and fit.model_version.startswith(FORWARD_MODEL_VERSION + "+long-bridge-")))
+    if not version_ok or not diagnostic.get("support_basis"):
+        raise ValueError("prediction_support_diagnostics_unavailable")
+    keys = tuple(fit.feature_keys)
+    if not keys or keys != tuple(sorted(keys)):
+        raise ValueError("prediction_feature_order_invalid")
+    try:
+        row = [Decimal(1), *(Decimal(x.fields[k]) for k in keys)]
+        basis = [[Decimal(value) for value in r] for r in diagnostic["support_basis"]]
+        constraints = [[Decimal(value) for value in r]
+                       for r in diagnostic["support_constraints"]]
+        leverage_limit = Decimal(diagnostic["leverage_limit"])
+        max_abs_y = Decimal(diagnostic["max_abs_target_ticks"])
+        if (any(not value.is_finite() for value in row)
+                or not basis
+                or any(len(r) != len(row) for r in basis + constraints)
+                or any(len(r) != len(basis[0]) for r in basis)):
+            raise ValueError("prediction_support_diagnostics_invalid")
+        if not _supported(row, basis, constraints, leverage_limit):
+            raise ValueError("prediction_input_outside_fitted_support")
+    except (KeyError, TypeError, ArithmeticError, InvalidOperation) as exc:
+        raise ValueError("prediction_input_outside_fitted_support") from exc
     try:
         calibration_theta = Decimal(str((calibration or {}).get("theta_ticks")))
     except ArithmeticError:
@@ -780,16 +927,33 @@ def predict_distribution(
             for kk in x.fields if kk in betas
         )
         resid = Decimal(fit.resid_std) if fit.resid_std is not None else None
+        if not exp.is_finite() or abs(exp) > max(Decimal(1), max_abs_y * Decimal(10)):
+            raise ValueError("prediction_estimate_outside_fitted_scale")
+        if resid is not None and (not resid.is_finite() or resid <= 0):
+            resid = None
+        interval_allowed = (fit.validation_status == "validated" and not fit.bridge
+                            and resid is not None)
+        interval_reason = None if interval_allowed else (
+            "long_horizon_interval_not_validated" if fit.bridge else
+            "forecast_validation_not_passed" if fit.validation_status != "validated" else
+            "forecast_residual_scale_unavailable")
+        def _tick_text(value: Decimal) -> str:
+            if value == 0 or abs(value) < Decimal("1e-40"):
+                return "0"
+            return str(value.normalize())
+
         out: dict[str, Any] = {
-            "expected_ticks": format(exp, "f"),
-            "variance_ticks": format(resid * resid, "f") if resid is not None else None,
-            "interval_lo_95": format(exp - Decimal("1.96") * resid, "f") if resid is not None else None,
-            "interval_hi_95": format(exp + Decimal("1.96") * resid, "f") if resid is not None else None,
+            "expected_ticks": _tick_text(exp),
+            "variance_ticks": _tick_text(resid * resid) if interval_allowed else None,
+            "interval_lo_95": _tick_text(exp - Decimal("1.96") * resid) if interval_allowed else None,
+            "interval_hi_95": _tick_text(exp + Decimal("1.96") * resid) if interval_allowed else None,
+            "interval_status": "model_implied" if interval_allowed else "refused",
+            "interval_reason": interval_reason,
             "p_positive": None,
             "p_above_theta": None,
             "probability_status": "model_implied" if probability_allowed else "refused",
             "probability_reason": probability_reason,
-            "resid_std": format(resid, "f") if resid is not None else None,
+            "resid_std": _tick_text(resid) if resid is not None else None,
             "fit_id": fit.fit_id,
             "horizon_ms": fit.horizon_ms,
             "forecast_type": "long_horizon_bridge" if fit.bridge else "native_forecast",
@@ -801,6 +965,13 @@ def predict_distribution(
             },
             "assumption": "normal-approx probabilities from residual std; stated, not proven",
             "calibration": calibration,
+            "numerical_diagnostics": {
+                "solver": diagnostic.get("solver"),
+                "rank": diagnostic.get("rank"),
+                "dropped_features": list(diagnostic.get("dropped_features") or ()),
+                "leverage_limit": diagnostic.get("leverage_limit"),
+                "supported": True,
+            },
         }
         if probability_allowed and resid is not None and resid > 0:
             from math import erf, sqrt as _sqrt
@@ -957,33 +1128,51 @@ def evaluate_forward_scenario(
         calibration = dict(calibration)
         if calibration.get("status") != "passed":
             calibration["refusal"] = calibration_refusal or "probability refused: calibration gate failed"
-    dist = predict_distribution(fit, x, calibration=calibration)
+    calibration_theta = None
+    if isinstance(calibration, dict) and calibration.get("theta_ticks") is not None:
+        try:
+            calibration_theta = Decimal(str(calibration["theta_ticks"]))
+        except (ArithmeticError, ValueError, TypeError):
+            calibration_theta = None
+    dist = predict_distribution(
+        fit, x, theta_ticks=calibration_theta, calibration=calibration)
     mu = Decimal(str(dist["expected_ticks"]))
     sig_raw = dist.get("resid_std")
     sig = Decimal(str(sig_raw)) if sig_raw is not None else None
-    null_probs = not calibrated or dist["probability_status"] == "refused"
-    # SE projection for bands.
-    band_method = "null-no-se"
+    null_probs = (not calibrated or dist["probability_status"] != "model_implied")
+    # Per-coefficient SEs ignore covariance; do not manufacture confidence
+    # bands from them. A target-specific reliability report is required for
+    # its own threshold (a zero-threshold sign report is not transferable).
+    band_method = "null-no-joint-uncertainty"
     se_mu: Decimal | None = None
-    with localcontext() as ctx:
-        ctx.prec = PRECISION
+    calibration_ok = (
+        isinstance(calibration, dict) and calibration.get("status") == "passed"
+        and calibration.get("fit_id") == fit.fit_id
+        and calibration.get("horizon_ms") == fit.horizon_ms
+        and calibration.get("split_method") == fit.split_method
+        and calibration.get("oos_cutoff_ts_ms") == fit.oos_cutoff_ts_ms
+        and calibration.get("n") == fit.n_oos
+    )
+    def _threshold_allowed(d_req: Decimal) -> bool:
+        if null_probs or not calibration_ok or fit.validation_status != "validated" or fit.bridge:
+            return False
         try:
-            terms: list[Decimal] = []
-            if fit.stderr.get("intercept") is not None:
-                terms.append(Decimal(str(fit.stderr["intercept"])) ** 2)
-            for kk, vv in x.fields.items():
-                s = fit.betas.get(kk) and fit.stderr.get(kk)
-                if s is not None:
-                    terms.append((Decimal(str(s)) * abs(Decimal(vv))) ** 2)
-            if terms:
-                se_mu = sum(terms, Decimal(0)).sqrt()
-                band_method = "se-projection-v1"
-            elif sig is not None and fit.n_obs > 0:
-                se_mu = sig / Decimal(fit.n_obs).sqrt()
-                band_method = "resid-over-sqrt-n-v1"
-        except Exception:
-            se_mu = None
-            band_method = "null-no-se"
+            return Decimal(str(calibration.get("theta_ticks"))) == d_req
+        except (ArithmeticError, ValueError, TypeError):
+            return False
+
+    threshold_reasons = []
+    for value in list(targets) + list(invalidations):
+        if isinstance(value, float):
+            raise TypeError("targets and invalidations must be Decimal, not float")
+        if not _threshold_allowed((value - spot_price) / tick_size):
+            threshold_reasons.append("threshold_calibration_not_provided")
+            break
+    probability_status = "refused" if threshold_reasons else "model_implied"
+    probability_reason = None if not threshold_reasons else (
+        calibration_refusal or dist.get("probability_reason")
+        or "target_threshold_calibration_not_provided; zero-threshold calibration is not transferable"
+    )
     out: dict[str, Any] = {
         "scenario_version": FORWARD_SCENARIO_VERSION,
         "fit_id": fit.fit_id, "horizon_ms": fit.horizon_ms,
@@ -1007,10 +1196,9 @@ def evaluate_forward_scenario(
             "linear_impact_scaling": False,
             **({"bridge": dict(fit.bridge)} if fit.bridge else {}),
         },
-        "probability_status": "model_implied" if not null_probs else "refused",
-        "probability_reason": (None if not null_probs else
-                               calibration_refusal or dist.get("probability_reason") or "caller_refused"),
-        "probability_note": "Target and stop thresholds are Gaussian projections, not separately calibrated.",
+        "probability_status": probability_status,
+        "probability_reason": probability_reason,
+        "probability_note": "Threshold probabilities require a matching threshold calibration; zero-threshold sign calibration is not transferable. Bands require joint covariance and are withheld.",
         "kind": "forward-conditional (horizon-native)",
         "targets": [], "invalidations": [],
     }
@@ -1022,15 +1210,8 @@ def evaluate_forward_scenario(
             d_req = (T - spot_price) / tick_size
             row: dict[str, Any] = {"T": format(T, "f"), "d_req_ticks": format(d_req, "f"),
                                    "p_ge": None, "p_lo": None, "p_hi": None}
-            if not null_probs and sig is not None and sig > 0:
-                assert sig > 0
+            if _threshold_allowed(d_req) and sig is not None and sig > 0:
                 row["p_ge"] = str(1.0 - _norm_cdf(float((d_req - mu) / sig)))
-                if se_mu is not None:
-                    row["p_lo"] = str(1.0 - _norm_cdf(float((d_req - (mu + Decimal("1.96") * se_mu)) / sig)))
-                    row["p_hi"] = str(1.0 - _norm_cdf(float((d_req - (mu - Decimal("1.96") * se_mu)) / sig)))
-                    lo, hi = row["p_lo"], row["p_hi"]
-                    if lo is not None and hi is not None and float(lo) > float(hi):
-                        row["p_lo"], row["p_hi"] = hi, lo
             out["targets"].append(row)
         for S in invalidations:
             if isinstance(S, float):
@@ -1038,15 +1219,8 @@ def evaluate_forward_scenario(
             d_req = (S - spot_price) / tick_size
             row2: dict[str, Any] = {"S": format(S, "f"), "d_req_ticks": format(d_req, "f"),
                                     "p_le": None, "p_lo": None, "p_hi": None}
-            if not null_probs and sig is not None and sig > 0:
-                assert sig > 0
+            if _threshold_allowed(d_req) and sig is not None and sig > 0:
                 row2["p_le"] = str(_norm_cdf(float((d_req - mu) / sig)))
-                if se_mu is not None:
-                    row2["p_lo"] = str(_norm_cdf(float((d_req - (mu + Decimal("1.96") * se_mu)) / sig)))
-                    row2["p_hi"] = str(_norm_cdf(float((d_req - (mu - Decimal("1.96") * se_mu)) / sig)))
-                    lo2, hi2 = row2["p_lo"], row2["p_hi"]
-                    if lo2 is not None and hi2 is not None and float(lo2) > float(hi2):
-                        row2["p_lo"], row2["p_hi"] = hi2, lo2
             out["invalidations"].append(row2)
     return out
 
@@ -1153,7 +1327,9 @@ def replay_forward_features(
     The external spans are passed on for label exclusions, not used to change
     previously observed feature values or quality.
     """
-    prefixes = replay_interval_prefixes(windowed, interval_ms=FORWARD_BUCKET_MS)
+    prefixes = replay_interval_prefixes(
+        windowed, interval_ms=FORWARD_BUCKET_MS, degraded_spans=degraded_spans,
+    )
     vectors: list[FeatureVector] = []
     quality_spans: list[dict[str, Any]] = [
         span for span in (degraded_spans or ())
@@ -1163,6 +1339,9 @@ def replay_forward_features(
         ts = event.current.exchange_ts_ms
         quality = event.source_quality
         ofi, average_depth = prefix if prefix is not None else (None, None)
+        if prefix is None and quality == "exact_feed":
+            # The external outage span covers this event's observation time.
+            quality = "capture_gap"
         try:
             vectors.append(build_feature_vector(
                 symbol=symbol, venue=venue, ts_ms=ts,

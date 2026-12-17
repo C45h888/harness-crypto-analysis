@@ -30,6 +30,8 @@ class OrderBookReconstructor:
         self.asks: dict[Decimal, Decimal] = {}
         self.last_update_id: int | None = None
         self.last_quote: BestQuoteState | None = None
+        self._bridge_allowed = False
+        self._mark_next_transition = False
 
     def bootstrap(self, snapshot: dict[str, Any], *, received_ts_ms: int) -> BestQuoteState:
         if str(snapshot.get("lastUpdateId", "")).strip() == "":
@@ -39,6 +41,8 @@ class OrderBookReconstructor:
         self.last_update_id = int(snapshot["lastUpdateId"])
         quote = self._quote(self.last_update_id, 0, received_ts_ms)
         self.last_quote = quote
+        self._bridge_allowed = True
+        self._mark_next_transition = False
         return quote
 
     def apply(self, delta: DepthDelta, *, bridging: bool = False) -> OrderBookEvent | None:
@@ -49,6 +53,8 @@ class OrderBookReconstructor:
             raise ValueError("book is not bootstrapped")
         if delta.final_update_id <= self.last_update_id:
             return None
+        if bridging and not self._bridge_allowed:
+            raise BookGapError("only the first advancing frame may bridge a snapshot")
         if self.venue == "futures":
             # Futures diff frames carry ABSOLUTE quantities per price level
             # and Binance coalesces many internal updates into each frame, so
@@ -60,8 +66,8 @@ class OrderBookReconstructor:
             # ONE legitimate exception: the BOOTSTRAP BRIDGE. The straddle
             # frame that splices a REST cut (S) into the live tape starts
             # BEFORE the cut (U < S < u, pu <= S) — its rewind is not an
-            # out-of-order arrival, it is the splice itself. Capture signals
-            # it explicitly via ``bridging``; no other caller may.
+            # out-of-order arrival, it is the splice itself. Capture and raw
+            # replay signal it explicitly via ``bridging``.
             if bridging:
                 # Mirror the straddle invariant capture already validated
                 # (pu <= S < u): the splice frame's diff basis (pu) is at-or-
@@ -70,7 +76,7 @@ class OrderBookReconstructor:
                 # can start past the cut while still chaining through it.
                 if not (
                     delta.previous_update_id is not None
-                    and delta.previous_update_id <= self.last_update_id
+                    and 0 <= delta.previous_update_id <= self.last_update_id
                     and delta.final_update_id > self.last_update_id
                 ):
                     raise BookGapError(
@@ -78,7 +84,8 @@ class OrderBookReconstructor:
                         f"incoming={delta.first_update_id}-{delta.final_update_id} "
                         f"pu={delta.previous_update_id}"
                     )
-            elif delta.first_update_id < self.last_update_id:
+            elif (delta.previous_update_id != self.last_update_id
+                  or delta.first_update_id < self.last_update_id):
                 raise BookGapError(
                     f"missed updates / out-of-order frame: local={self.last_update_id} "
                     f"incoming={delta.first_update_id}-{delta.final_update_id} "
@@ -93,6 +100,12 @@ class OrderBookReconstructor:
                 )
         self._apply_levels(self.bids, delta.bids)
         self._apply_levels(self.asks, delta.asks)
+        self._bridge_allowed = False
+        # A bridge may change only deep levels. Mark the first *published*
+        # transition so a durable replay can see segment boundaries even if
+        # the separate Redis status ledger has expired.
+        if bridging:
+            self._mark_next_transition = True
         self.last_update_id = delta.final_update_id
         current = self._quote(delta.final_update_id, delta.exchange_ts_ms, delta.received_ts_ms)
         previous = self.last_quote
@@ -101,8 +114,11 @@ class OrderBookReconstructor:
             return None
         if self._same_quote(previous, current):
             return None
+        quality = "bootstrap" if self._mark_next_transition else "exact_feed"
+        self._mark_next_transition = False
         return OrderBookEvent(previous=previous, current=current,
                               contribution=event_contribution(previous, current),
+                              source_quality=quality,
                               l2=self._l2_state(delta.final_update_id,
                                                 delta.exchange_ts_ms, delta.received_ts_ms))
 

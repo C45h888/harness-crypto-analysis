@@ -589,8 +589,8 @@ class MicrostructureEvidence:
 # ---------------------------------------------------------------------------
 
 FEATURE_VECTOR_VERSION = "xt-v2"
-FORWARD_MODEL_VERSION = "forward-ols-v3"
-HYPOTHESIS_VERSION = "hyp-v1"
+FORWARD_MODEL_VERSION = "forward-ols-v4"
+HYPOTHESIS_VERSION = "hyp-v2"
 EVIDENCE_V2_VERSION = "evidence-v2"
 
 
@@ -756,6 +756,7 @@ class ForwardFit:
     n_train_purged: int = 0
     n_train_unresolved: int = 0
     n_oos_unresolved: int = 0
+    numerical_diagnostics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -798,6 +799,7 @@ class ForwardFit:
             "n_train_purged": self.n_train_purged,
             "n_train_unresolved": self.n_train_unresolved,
             "n_oos_unresolved": self.n_oos_unresolved,
+            "numerical_diagnostics": dict(self.numerical_diagnostics),
             "bridge": dict(self.bridge) if self.bridge else None,
         }
 
@@ -844,6 +846,7 @@ class ForwardFit:
             n_train_purged=int(payload.get("n_train_purged") or 0),
             n_train_unresolved=int(payload.get("n_train_unresolved") or 0),
             n_oos_unresolved=int(payload.get("n_oos_unresolved") or 0),
+            numerical_diagnostics=dict(payload.get("numerical_diagnostics") or {}),
             bridge=payload.get("bridge"),
         )
 
