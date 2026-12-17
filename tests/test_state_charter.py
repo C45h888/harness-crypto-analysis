@@ -29,7 +29,6 @@ import market_service.microstructure.fitting_route_c as fitting_route_c
 import market_service.microstructure.horizon_bridge as horizon_bridge
 import market_service.nooa_harness.engine.task_directive as task_directive
 import market_service.runtime.contracts as runtime_contracts
-import market_service.runtime.horizon_spans as horizon_spans
 import market_service.runtime.horizons as horizons
 import market_service.substrate_worker.contracts as substrate_contracts
 from market_service.nooa_harness.engine.failure_fsm import FailureClass
@@ -94,16 +93,6 @@ class HorizonNamespaceTests(unittest.TestCase):
     def test_fitting_common_scenario_horizons_resolve_to_owner(self):
         self.assertIs(fitting_common.SCENARIO_HORIZONS,
                       horizons.LONG_HORIZONS_SECONDS)
-
-    def test_horizon_spans_names_resolve_to_owner(self):
-        self.assertIs(horizon_spans.NATIVE_HORIZONS,
-                      horizons.NATIVE_HORIZON_NAMES)
-        self.assertIs(horizon_spans.LONG_HORIZONS, horizons.HORIZON_NAMES)
-        self.assertIs(horizon_spans.SPAN_HORIZONS,
-                      horizons.SPAN_HORIZON_NAMES)
-        # The span slice surface (interaction_plane --span + the horizon_span
-        # plane) is retired, so the interaction plane no longer re-exports this
-        # vocabulary at all: there is exactly one claimant left.
 
     def test_no_module_outside_the_owner_defines_horizon_numbers(self):
         """AST scan: any MODULE-LEVEL assignment whose target name mentions
@@ -292,12 +281,6 @@ class StatusFamilyTests(unittest.TestCase):
             {"healthy", "degraded", "insufficient_data"},
         )
 
-    def test_span_fit_family_frozen(self):
-        self.assertEqual(
-            set(horizon_spans.STATUSES),
-            {"validated", "provisional", "insufficient"},
-        )
-
     def test_failure_family_is_the_declared_enum(self):
         self.assertEqual(
             {member.value for member in FailureClass},
@@ -308,7 +291,6 @@ class StatusFamilyTests(unittest.TestCase):
     def test_families_are_pairwise_disjoint(self):
         families = {
             "payload_health": set(substrate_contracts.PAYLOAD_STATUSES),
-            "span_fit": set(horizon_spans.STATUSES),
             "transport_liveness": set(capture.STATUS_TRANSITIONS),
             "failure_class": {m.value for m in FailureClass},
         }

@@ -4,7 +4,10 @@ from __future__ import annotations
 from typing import Any
 
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
-from .replay_adapter import _read_windowed_events, _with_replay_cutoff, frozen_prior_outputs
+from .replay_adapter import (
+    DEFAULT_MAX_EVENT_GAP_MS, _degraded_spans, _read_windowed_events,
+    _with_replay_cutoff, frozen_prior_outputs,
+)
 from .tick_guard import _frozen_tick
 
 def _price_fit_from_dict(data: dict[str, Any]) -> Any | None:
@@ -162,7 +165,13 @@ async def _tool_fit_beta(
                 cap.name, scope, "ok",
                 detail={"status": "insufficient", "reason": "fewer than 2 events"},
             )
-        intervals = fitting_mod.replay_intervals(windowed, interval_ms=interval_s * 1_000)
+        spans = await _degraded_spans(
+            store, symbol, venue, windowed=windowed,
+            max_event_gap_ms=DEFAULT_MAX_EVENT_GAP_MS, postgres=postgres,
+        )
+        intervals = fitting_mod.replay_intervals(
+            windowed, interval_ms=interval_s * 1_000, degraded_spans=spans,
+        )
         if intervals and intervals[-1].end_ts_ms > end_ts:
             intervals = intervals[:-1]
         if not intervals:
@@ -195,4 +204,3 @@ async def _tool_fit_beta(
         )
     except CapabilityDenied as exc:
         return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
-

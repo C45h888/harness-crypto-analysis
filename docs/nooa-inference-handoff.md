@@ -1,5 +1,9 @@
 # NOOA Inference Plane — Contextual Handoff
 
+Status: SUPERSEDED by `docs/RUNTIME_CONFORMITY.md`. Intermediate-stale snapshot
+(pre-`CanonicalOutput`, staged P1→P6, `InferenceArtifact`, 19 tools, autonomous
+wake). Kept for provenance — do not follow for runtime questions.
+
 **Date:** 2026-09-07 · **Branch:** `feature/raw-evidence-json-contract` (ahead of origin by 3+ commits, uncommitted work present)
 **Scope:** `market_service/nooa_harness/` OO agent (InferenceEngine) + deterministic microstructure stack.
 **Live scope:** SOLUSDT / futures (`.env`: `MICROSTRUCTURE_SYMBOL=SOLUSDT`, `MICROSTRUCTURE_VENUE=futures`).

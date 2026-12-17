@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 
 from ..accounting import RuntimeBudgetExceeded
@@ -147,13 +148,6 @@ async def run_plan_bound_acquisition(
         ctx.gathered.gate_status if ctx.gathered is not None else "provisional"
     )
     gate_reasons = list(ctx.gathered.gate_reasons) if ctx.gathered is not None else []
-    # DATA gate: the status is adjudicated by the gate registry, not written
-    # inline. Policy is unchanged (provisional unless insufficient).
-    _data_verdict = gates.evaluate(gates.GateKind.DATA, {
-        "status": gate_status, "reasons": list(gate_reasons)})
-    gates.record_verdict(_data_verdict, st,
-                         segment=getattr(ctx, "task_id", None))
-    gate_status = str(_data_verdict.facts_dict().get("status") or gate_status)
     if gate_status == "validated" and forward_status != "validated":
         gate_status = "provisional"
         gate_reasons = list(gate_reasons) + [
@@ -161,6 +155,12 @@ async def run_plan_bound_acquisition(
             if forward_status is not None
             else "forward ForecastResult unavailable"
         ]
+    # Adjudicate and record the SAME gate state that output will freeze.
+    _data_verdict = gates.evaluate(gates.GateKind.DATA, {
+        "status": gate_status, "reasons": list(gate_reasons)})
+    gates.record_verdict(_data_verdict, st,
+                         segment=getattr(ctx, "task_id", None))
+    gate_status = str(_data_verdict.facts_dict().get("status") or gate_status)
 
     # Directive-driven scenario pre-acquisition: a target-bearing native
     # task gets its P(T)/P(S) curves computed deterministically under the
@@ -253,5 +253,47 @@ async def run_plan_bound_acquisition(
         "reason": ((forecast_log or {}).get("detail")
                    if isinstance(forecast_log, dict) else "not_run"),
     }
+    from ...live_gate import live_gate_enabled
+    if live_gate_enabled(getattr(engine, "settings", None)):
+        if isinstance(forecast_result, dict):
+            _generated = forecast_result.get("generated_at_ms")
+            if isinstance(_generated, int) and not isinstance(_generated, bool):
+                _expires = _generated + int(_forecast_horizon_ms)
+                _acq["forecast_validity"] = {
+                    "as_of_ms": _generated,
+                    "horizon_ms": int(_forecast_horizon_ms),
+                    "expires_at_ms": _expires,
+                    "status": "pending_settlement",
+                }
+        _targets = [t["value"] for t in task_plan.get("targets") or []]
+        _stops = [s["value"] for s in task_plan.get("invalidations") or []]
+        if task_plan.get("horizon_regime") == "long" and _targets:
+            try:
+                from market_service.microstructure.target_hypothesis import build_target_hypothesis
+                from ...inference.tooling.replay_adapter import _forward_replay
+                from ...inference.tooling.tick_guard import _frozen_tick
+
+                replay = await _forward_replay(
+                    engine.store, engine.symbol, engine.venue,
+                    window_minutes=int(_window),
+                    tick_size=_frozen_tick(engine.symbol, engine.venue, None),
+                    postgres=engine.postgres,
+                )
+                _target_hypothesis = build_target_hypothesis(
+                    replay.inputs[0], symbol=engine.symbol, venue=engine.venue,
+                    target_price=_targets[0],
+                    invalidation_price=_stops[0] if _stops else None,
+                    horizon=str(task_plan.get("scenario_horizon") or ""),
+                    degraded_spans=replay.spans,
+                )
+                _target_hypothesis["published_at_ms"] = time.time_ns() // 1_000_000
+                _acq["target_hypothesis"] = _target_hypothesis
+            except Exception as exc:
+                _acq["target_hypothesis"] = {
+                    "status": "refused", "reason": f"{type(exc).__name__}: {exc}",
+                    "target_price": _targets[0],
+                    "invalidation_price": _stops[0] if _stops else None,
+                    "horizon": str(task_plan.get("scenario_horizon") or ""),
+                }
     st.controller = controller
     ctx.controller = controller

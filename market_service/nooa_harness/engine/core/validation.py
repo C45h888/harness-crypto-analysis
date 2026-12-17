@@ -505,8 +505,15 @@ def final_evidence_digest(st: CycleRuntimeState) -> str:
     proof = evidence_rows(accumulated, refusals=refusals, horizon_ms=horizon_ms)
     scenario = {key: accumulated[key] for key in ("calc.scenario.evaluate", "calc.forward.scenario")
                 if key in accumulated}
-    return _bounded_prompt_json({"citations": proof, "comparison": comparison, "scenario": scenario},
-                                13_000, priority=("citations", "comparison", "scenario"))
+    payload: dict[str, Any] = {"citations": proof, "comparison": comparison, "scenario": scenario}
+    _acq = (getattr(st, "deterministic_state", None) or {}).get("acquisition") or {}
+    if isinstance(_acq, dict) and isinstance(_acq.get("target_hypothesis"), dict):
+        payload["target_hypothesis"] = _acq["target_hypothesis"]
+    if isinstance(_acq, dict) and isinstance(_acq.get("forecast_validity"), dict):
+        payload["forecast_validity"] = _acq["forecast_validity"]
+    return _bounded_prompt_json(payload, 13_000,
+                                priority=("citations", "comparison", "scenario",
+                                          "target_hypothesis", "forecast_validity"))
 
 
 async def _forced_final_turn(
@@ -751,5 +758,4 @@ def _record_evidence_salvage(
             detail={"dropped": list(dropped)}, segment=segment)
     except Exception:
         log.exception("evidence salvage record failed; continuing")
-
 

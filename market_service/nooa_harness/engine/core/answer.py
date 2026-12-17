@@ -571,14 +571,35 @@ def answer_inputs_from_record(
     adjudication = adjudication if isinstance(adjudication, dict) else None
 
     raw_limitations = interp.get("limitations")
+    authored_limitations = (
+        [str(item) for item in raw_limitations
+         if _text(item) is not None]
+        if isinstance(raw_limitations, (list, tuple)) else []
+    )
+    acquisition = ds.get("acquisition")
+    acquisition = acquisition if isinstance(acquisition, dict) else {}
+    forecast_validity = acquisition.get("forecast_validity")
+    target_hypothesis = acquisition.get("target_hypothesis")
+    if isinstance(forecast_validity, dict) and forecast_validity.get("status") == "expired":
+        _expired_note = (
+            "The forecast's validity window ended before this answer was completed; "
+            "its numerical estimates are historical, not a current forecast."
+        )
+        if _expired_note not in authored_limitations:
+            authored_limitations.append(_expired_note)
+    if isinstance(target_hypothesis, dict):
+        _target_note = (
+            "The target-first-passage hypothesis is unvalidated and pre-outcome; "
+            "resolve it offline against later exact midpoints before expiry."
+        )
+        if _target_note not in authored_limitations:
+            authored_limitations.append(_target_note)
     authored = {
         "summary": _text(interp.get("summary")),
         "evidence": evidence,
         "scenario_rationale": _text(scenario_block.get("rationale")),
         "model_separation": _text(interp.get("model_separation")),
-        "limitations": [str(item) for item in raw_limitations
-                        if _text(item) is not None]
-        if isinstance(raw_limitations, (list, tuple)) else [],
+        "limitations": authored_limitations,
     }
     gate_data = {
         "hypothesis": {"H0": _text(hypothesis.get("H0")),
@@ -626,6 +647,10 @@ def answer_inputs_from_record(
         gate_data["comparison"] = interp["comparison"]
     if isinstance(interp.get("primary_evidence_details"), list) and interp["primary_evidence_details"]:
         gate_data["primary_evidence_details"] = interp["primary_evidence_details"]
+    if isinstance(forecast_validity, dict):
+        gate_data["forecast_validity"] = forecast_validity
+    if isinstance(target_hypothesis, dict):
+        gate_data["target_hypothesis"] = target_hypothesis
     conformance = {
         "hard_misses": [str(m) for m in (conformance_record.get("hard_misses") or [])],
         "conflicts": [str(c) for c in (conformance_record.get("conflicts") or [])],
@@ -690,7 +715,7 @@ def answer_material_from_skeleton(
             return value
         return dumped[:cap] + "… [truncated]"
 
-    return {
+    material = {
         "task": _text(skeleton.get("task")),
         "engine_verdict": _text(skeleton.get("hypothesis_verdict")),
         "verdict_reason": _text(skeleton.get("verdict_reason")),
@@ -739,6 +764,11 @@ def answer_material_from_skeleton(
             "correction_used": bool(conformance.get("correction_used")),
         },
     }
+    if isinstance(skeleton.get("target_hypothesis"), dict):
+        material["target_hypothesis"] = skeleton["target_hypothesis"]
+    if isinstance(skeleton.get("forecast_validity"), dict):
+        material["forecast_validity"] = skeleton["forecast_validity"]
+    return material
 
 
 def answer_from_record(record: dict[str, Any] | None) -> str | None:
@@ -955,6 +985,10 @@ def compose_answer_structured(
             **({"comparison": dict(gate["comparison"])} if gate.get("comparison") else {}),
             **({"primary_evidence_details": gate["primary_evidence_details"]}
                if gate.get("primary_evidence_details") else {}),
+            **({"target_hypothesis": dict(gate["target_hypothesis"])}
+               if isinstance(gate.get("target_hypothesis"), dict) else {}),
+            **({"forecast_validity": dict(gate["forecast_validity"])}
+               if isinstance(gate.get("forecast_validity"), dict) else {}),
         },
         "conformance": {
             "hard_misses": hard_misses,
@@ -1068,6 +1102,23 @@ def render_answer(structured: dict[str, Any]) -> str:
     for path in scenario.get("cited") or []:
         lines.append(f"cited: {path}")
     lines.append("")
+    target_hypothesis = gate.get("target_hypothesis")
+    if isinstance(target_hypothesis, dict):
+        lines.append("--- target hypothesis (first midpoint touch before invalidation) ---")
+        for key in ("hypothesis_id", "symbol", "venue", "horizon", "direction",
+                    "as_of_ms", "expires_at_ms", "reference_price", "target_price",
+                    "invalidation_price", "prediction", "validation_status",
+                    "reason"):
+            if key in target_hypothesis:
+                lines.append(f"{key}: {target_hypothesis.get(key)}")
+        lines.append("")
+    forecast_validity = gate.get("forecast_validity")
+    if isinstance(forecast_validity, dict):
+        lines.append("--- forecast validity ---")
+        for key in ("as_of_ms", "horizon_ms", "expires_at_ms", "checked_at_ms", "status"):
+            if key in forecast_validity:
+                lines.append(f"{key}: {forecast_validity.get(key)}")
+        lines.append("")
     directive = gate["directive"]
     lines.append("--- directive ---")
     horizon = directive.get("horizon")

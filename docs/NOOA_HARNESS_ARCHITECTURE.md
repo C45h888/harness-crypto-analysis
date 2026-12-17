@@ -1,6 +1,8 @@
 # NOOA Harness Architecture
 
-Status: design contract for the first integration phase
+Status: SUPERSEDED by `docs/RUNTIME_CONFORMITY.md`. Kept for provenance —
+do not follow for runtime questions. Current: `docs/CANONICAL_RUNTIME_DOCTRINE.md`
++ `docs/NOOA_RUNTIME_AUDIT.md` (InferenceEngine + canonical_output + answer).
 
 This document defines how the NOOA harness will enter the existing canonical
 runtime without replacing its deterministic market pipeline.

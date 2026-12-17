@@ -6,11 +6,11 @@ from typing import Any
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 from market_service.microstructure.horizon_bridge import LONG_HORIZONS_MS
 from .replay_adapter import (
-    DEFAULT_MAX_EVENT_GAP_MS, _degraded_spans, _forward_replay_inputs, _read_windowed_events,
+    DEFAULT_MAX_EVENT_GAP_MS, _degraded_spans, _forward_replay, _forward_replay_inputs, _read_windowed_events,
     _with_replay_cutoff,
 )
 from .tick_guard import _frozen_tick
-from .tools_forward import dispatch_calc_forward_fit
+from .tools_forward import _fit_for_horizon_cached, dispatch_calc_forward_fit
 
 @_with_replay_cutoff
 async def dispatch_calc_hypothesis_test(
@@ -34,9 +34,10 @@ async def dispatch_calc_hypothesis_test(
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "hypothesis_id required (pre-registration)"})
         # Shared interval-attached replay (same semantic as forecast/fit).
-        _windowed, _vecs, _mids, pairs, _join_log = await _forward_replay_inputs(
+        replay = await _forward_replay(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
+        pairs = replay.inputs[3]
         fit_dict, fit_log = await dispatch_calc_forward_fit(
             store, symbol, venue, window_minutes=window_minutes, horizon_ms=horizon_ms, tick_size=tick_size,
             postgres=postgres)
@@ -151,9 +152,10 @@ async def dispatch_calc_decay_report(
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no forward fits"})
         # Pairs for counts: one shared interval-attached replay (not per-horizon).
-        _windowed, _vecs, _mids, pairs_ref, _join_log = await _forward_replay_inputs(
+        replay = await _forward_replay(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
+        pairs_ref = replay.inputs[3]
         pairs_ref = pairs_ref or []
         rep = fm.skill_decay_report(pairs_ref, fits)
         return rep, capability_log_entry(cap.name, scope, "ok",
@@ -181,11 +183,11 @@ async def dispatch_calc_discipline_audit(
     try:
         cap.validate_scope(symbol, venue)
         tick_size = _frozen_tick(symbol, venue, tick_size)
-        _windowed, _vecs, _mids, pairs, _join_log = await _forward_replay_inputs(
+        replay = await _forward_replay(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
-        pairs = pairs or []
-        fits = {h: fm.fit_forward_ols(pairs, symbol=symbol, venue=venue, horizon_ms=h)[0]
+        pairs = replay.inputs[3] or []
+        fits = {h: _fit_for_horizon_cached(replay, pairs, symbol, venue, h)[0]
                 for h in fm.FORWARD_HORIZONS_MS}
         out = discipline_audit(forward_pairs=pairs, fits=fits, cost_statement=cost_statement)
         return out, capability_log_entry(cap.name, scope, "ok", detail={"verdict": out["verdict"]})
@@ -193,4 +195,3 @@ async def dispatch_calc_discipline_audit(
         return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
     except Exception as exc:
         return None, capability_log_entry(cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}")
-

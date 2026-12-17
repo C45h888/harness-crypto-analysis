@@ -136,7 +136,26 @@ async def execute_tool(
     if name == "micro.fit_beta":
         return await _tool_fit_beta(store, symbol, venue, args, postgres=postgres)
     if name == "calc.ofi.intervals":
-        return await dispatch_calc_ofi_intervals(store, symbol, venue, interval_ms=int(args.get("interval_ms") or args.get("interval_seconds", 10)*1000 if "interval_seconds" in args else 10_000), window_minutes=int(args.get("window_minutes") or 30), postgres=postgres)
+        try:
+            if "interval_seconds" in args:
+                seconds = args["interval_seconds"]
+                if isinstance(seconds, bool) or seconds not in (10, 15, 30):
+                    raise ValueError("interval_seconds outside [10, 15, 30]")
+                interval_ms = int(seconds) * 1_000
+            else:
+                interval_ms = args.get("interval_ms", 10_000)
+                if isinstance(interval_ms, bool) or not isinstance(interval_ms, int) \
+                        or not 0 < interval_ms <= 3_600_000:
+                    raise ValueError("interval_ms must be an integer in (0, 3600000]")
+        except (TypeError, ValueError) as exc:
+            return None, capability_log_entry(
+                "tool.denied-arguments:calc.ofi.intervals",
+                {"symbol": symbol, "venue": venue}, "denied", detail=str(exc),
+            )
+        return await dispatch_calc_ofi_intervals(
+            store, symbol, venue, interval_ms=interval_ms,
+            window_minutes=int(args.get("window_minutes") or 30), postgres=postgres,
+        )
     if name == "calc.depth.average":
         return await dispatch_calc_ad_average(store, symbol, venue, window_minutes=int(args.get("window_minutes") or 30), postgres=postgres)
     if name == "calc.observation.build":
@@ -239,4 +258,3 @@ async def execute_tool(
     return None, capability_log_entry(
         "tool.unrouted", {"name": name}, "denied", detail="no dispatch path",
     )
-

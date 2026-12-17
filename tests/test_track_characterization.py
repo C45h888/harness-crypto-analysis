@@ -296,9 +296,10 @@ class ProvenanceWalkTests(unittest.IsolatedAsyncioTestCase):
         _report("price-target", m)
         self.assertEqual(m["reason_position"], 3)
         self.assertTrue(all(m["positions_complete"].values()))
-        # No collated runs in the fake world: forward scenario refuses
-        # cleanly (attempted finding, never chain-missing).
-        self.assertIn("calc.forward.scenario", m["chain_refused"])
+        # The scenario is evaluated against the cycle's frozen midpoint;
+        # probabilities remain refused unless the threshold is calibrated.
+        self.assertNotIn("calc.forward.scenario", m["chain_refused"])
+        self.assertTrue(m["chain_complete"])
         self.assertNotIn("calc.forward.scenario", m["chain_missing"])
         self.assertEqual(m["terminal"], "settled")
         self.assertTrue(m["passed"])

@@ -1,5 +1,9 @@
 # NOOA Harness Boundary — subordinate runtime module
 
+> Status: CONFORMITY SPLIT — see `docs/RUNTIME_CONFORMITY.md` (CURRENT).
+> Current entry: `market inference run/answer/read` via `inference_runner.py`
+> (InferenceEngine + canonical_output + answer). The older analyst-suite layout
+> and commands described below are HISTORICAL.
 > For the current `market inference` entry point, hard reasoning track, and
 > canonical answer contract, see [the runtime audit](../../docs/NOOA_RUNTIME_AUDIT.md).
 > The older analyst-suite layout and commands described below are historical.

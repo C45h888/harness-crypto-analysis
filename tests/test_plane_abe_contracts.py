@@ -41,10 +41,11 @@ class VenueRefusalTests(unittest.TestCase):
     def setUp(self):
         import os
         self._env = {k: os.environ.get(k) for k in
-                     ("MICROSTRUCTURE_VENUE", "SYMBOLS", "DATABASE_URL")}
+                     ("MICROSTRUCTURE_VENUE", "SYMBOLS", "DATABASE_URL", "MICRO_LIVE_GATE")}
         os.environ["MICROSTRUCTURE_VENUE"] = "futures"
         os.environ["SYMBOLS"] = "SOLUSDT"
         os.environ["DATABASE_URL"] = "postgresql://localhost:5432/test"
+        os.environ["MICRO_LIVE_GATE"] = "0"
 
     def tearDown(self):
         import os

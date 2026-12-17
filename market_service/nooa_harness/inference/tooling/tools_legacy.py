@@ -6,10 +6,11 @@ from typing import Any
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 from .history_adapter import (
     _depth_fit_from_dict,
+    _load_prior_block_fits,
     _price_fit_from_dict,
     _tool_fit_beta,
 )
-from .replay_adapter import _read_replay_events, _read_windowed_events, _with_replay_cutoff
+from .replay_adapter import _forward_replay, _with_replay_cutoff
 from .registry import _bounded
 from .tick_guard import _frozen_tick
 
@@ -24,13 +25,20 @@ async def dispatch_calc_ofi_intervals(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_ms": interval_ms, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        _, windowed, _, _, dropped = await _read_windowed_events(
-            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=_frozen_tick(symbol, venue, None), postgres=postgres,
         )
-        intervals = fm.replay_intervals(windowed, interval_ms=interval_ms)
+        windowed = replay.inputs[0]
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=interval_ms, degraded_spans=replay.spans,
+        )
         # Return OFI-only projection (paper Cont OFI_k), AD stripped for split discipline
         projected = [{"start_ts_ms": i.start_ts_ms, "end_ts_ms": i.end_ts_ms, "ofi": str(i.ofi), "event_count": i.event_count, "quality": i.quality} for i in intervals]
-        return _bounded(projected, 200), capability_log_entry(cap.name, scope, "ok", detail={"intervals": len(intervals), "dropped": dropped, "note": "AD excluded — use calc.depth.average separately"})
+        # Cover the largest documented window (60m) at the canonical 10s
+        # cadence before applying the context bound. Aggregates are computed
+        # before truncation; the list projection is bounded for prompts.
+        return _bounded(projected, 400), capability_log_entry(cap.name, scope, "ok", detail={"intervals": len(intervals), "note": "AD excluded — use calc.depth.average separately"})
     except CapabilityDenied as exc:
         return [], capability_log_entry(cap.name, scope, "denied", detail=str(exc))
     except Exception as exc:
@@ -50,10 +58,14 @@ async def dispatch_calc_ad_average(
     scope = {"symbol": symbol.upper(), "venue": venue, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        _, windowed, _, _, dropped = await _read_windowed_events(
-            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=_frozen_tick(symbol, venue, None), postgres=postgres,
         )
-        intervals = fm.replay_intervals(windowed, interval_ms=10_000)
+        windowed = replay.inputs[0]
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=10_000, degraded_spans=replay.spans,
+        )
         # AD per block via DepthAverager semantics: mean (qB+qA)/2
         ads = [str(i.average_depth) if i.average_depth is not None else None for i in intervals]
         valid_ads = [a for a in ads if a is not None]
@@ -79,10 +91,14 @@ async def dispatch_calc_observation_build(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_seconds": interval_seconds, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        _, windowed, _, _, dropped = await _read_windowed_events(
-            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=_frozen_tick(symbol, venue, None), postgres=postgres,
         )
-        intervals = fm.replay_intervals(windowed, interval_ms=interval_seconds*1000)
+        windowed = replay.inputs[0]
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=interval_seconds * 1000, degraded_spans=replay.spans,
+        )
         from market_service.microstructure.tick import resolve_tick_size
         observations, excluded = fm.build_observations(intervals, tick_size=resolve_tick_size(symbol, venue))
         proj = [{"ofi": str(o.ofi), "delta_ticks": str(o.delta_ticks), "average_depth": str(o.average_depth) if o.average_depth else None, "quality": o.quality} for o in observations[:50]]
@@ -106,10 +122,14 @@ async def dispatch_calc_fit_price_impact(
     scope = {"symbol": symbol.upper(), "venue": venue, "interval_seconds": interval_seconds}
     try:
         cap.validate_scope(symbol, venue)
-        _, windowed, _, _, _ = await _read_windowed_events(
-            store, symbol, venue, window_minutes=window_minutes, postgres=postgres,
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=_frozen_tick(symbol, venue, None), postgres=postgres,
         )
-        intervals = fm.replay_intervals(windowed, interval_ms=interval_seconds*1000)
+        windowed = replay.inputs[0]
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=interval_seconds * 1000, degraded_spans=replay.spans,
+        )
         from market_service.microstructure.tick import resolve_tick_size
         fit, _ = fm.fit_price_impact(intervals, symbol=symbol, venue=venue, tick_size=resolve_tick_size(symbol, venue), interval_seconds=interval_seconds)
         return fit.to_dict(), capability_log_entry(cap.name, scope, "ok", detail={"beta": str(fit.beta), "status": fit.status})
@@ -121,24 +141,53 @@ async def dispatch_calc_fit_price_impact(
 
 @_with_replay_cutoff
 async def dispatch_calc_fit_depth_scaling(
-    store: RedisRuntimeStore, symbol: str, venue: str,
+    store: RedisRuntimeStore, symbol: str, venue: str, *, interval_seconds: int = 10, window_minutes: int = 30,
     postgres: Any | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Tool: calc.fit.depth_scaling — lnβ = ln c - λ ln AD, needs ≥3 blocks. Derived diagnostic."""
+    """Tool: calc.fit.depth_scaling — lnβ = ln c − λ ln AD across blocks.
+
+    A single window yields ONE β, so the log-log fit is unidentified from it.
+    Blocks = prior block fits from the durable ledger (same source
+    ``micro.fit_beta`` uses) + the current window's fit. Fewer than
+    ``MIN_DEPTH_BLOCKS`` usable blocks returns status ``insufficient`` with
+    null coefficients — never a fabricated value.
+    """
+    from decimal import Decimal
+
     import market_service.microstructure as fm
     cap = CAPABILITIES["calc.fit_depth_scaling"]
-    scope = {"symbol": symbol.upper(), "venue": venue}
+    scope = {"symbol": symbol.upper(), "venue": venue, "interval_seconds": interval_seconds}
     try:
         cap.validate_scope(symbol, venue)
-        # For split discipline, we can only fit depth scaling from history — single window gives n_blocks=1 → insufficient by design
-        events, _ = await _read_replay_events(store, symbol, venue, postgres=postgres)
-        intervals = fm.replay_intervals(events, interval_ms=10_000)
-        from market_service.microstructure.tick import resolve_tick_size
-        fit, _ = fm.fit_price_impact(intervals, symbol=symbol, venue=venue, tick_size=resolve_tick_size(symbol, venue), interval_seconds=10) if intervals else (None,None)
-        if fit is None:
-            return None, capability_log_entry(cap.name, scope, "ok", detail={"status": "insufficient", "reason": "no intervals"})
-        depth_fit = fm.fit_depth_scaling([fit], symbol=symbol, venue=venue)
-        return depth_fit.to_dict(), capability_log_entry(cap.name, scope, "ok", detail={"status": depth_fit.status, "n_blocks": depth_fit.n_blocks, "note": "derived, not prediction"})
+        tick = Decimal(_frozen_tick(symbol, venue, None))
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=str(tick), postgres=postgres,
+        )
+        windowed = replay.inputs[0]
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=interval_seconds * 1000, degraded_spans=replay.spans,
+        )
+        if not intervals:
+            return None, capability_log_entry(
+                cap.name, scope, "ok",
+                detail={"status": "insufficient", "reason": "no intervals"},
+            )
+        fit, _ = fm.fit_price_impact(
+            intervals, symbol=symbol, venue=venue, tick_size=tick,
+            interval_seconds=interval_seconds,
+        )
+        prior = await _load_prior_block_fits(
+            postgres, symbol, venue, interval_seconds=interval_seconds, store=store,
+        )
+        depth_fit = fm.fit_depth_scaling(
+            [*prior, fit], symbol=symbol, venue=venue,
+        )
+        return depth_fit.to_dict(), capability_log_entry(
+            cap.name, scope, "ok",
+            detail={"status": depth_fit.status, "n_blocks": depth_fit.n_blocks,
+                    "note": "derived, not prediction"},
+        )
     except CapabilityDenied as exc:
         return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
     except Exception as exc:
@@ -202,16 +251,24 @@ async def dispatch_calc_derived_diagnostic(
                 )
             ofi_source = "scenario_arg"
         else:
-            events, _dropped = await _read_replay_events(store, symbol, venue, postgres=postgres)
-            intervals = fm.replay_intervals(events, interval_ms=interval_seconds * 1_000)
-            if not intervals:
+            replay = await _forward_replay(
+                store, symbol, venue, window_minutes=window_minutes,
+                tick_size=_frozen_tick(symbol, venue, None), postgres=postgres,
+            )
+            intervals = fm.replay_intervals(
+                replay.inputs[0], interval_ms=interval_seconds * 1_000,
+                degraded_spans=replay.spans,
+            )
+            exact = [interval for interval in intervals
+                     if interval.quality == "exact_feed" and interval.event_count > 0]
+            if not exact:
                 return None, capability_log_entry(
                     cap.name, scope, "ok",
                     detail={"status": "refused",
                             "reason": "no closed intervals for default OFI"},
                 )
-            ofi_dec = intervals[-1].ofi
-            ofi_source = "latest_interval"
+            ofi_dec = exact[-1].ofi
+            ofi_source = "latest_closed_exact_interval"
         tick_size = Decimal(str(evidence_dict.get("tick_size") or _frozen_tick(symbol, venue)))
         try:
             derived = fm.derive_price_delta(
@@ -276,8 +333,6 @@ async def dispatch_calc_scenario_evaluate(
     from decimal import Decimal, InvalidOperation
 
     import market_service.microstructure as fm
-    from market_service.runtime import read_paths
-
     cap = CAPABILITIES["calc.scenario.evaluate"]
     scope = {"symbol": symbol.upper(), "venue": venue,
               "interval_seconds": interval_seconds,
@@ -320,26 +375,35 @@ async def dispatch_calc_scenario_evaluate(
         dsf_dict = evidence_dict.get("depth_scaling_fit")
         depth_fit = (_depth_fit_from_dict(dsf_dict)
                      if isinstance(dsf_dict, dict) else None)
-        # Current price: tool-resolved from LIVE projections (derivatives
-        # cache first, then microstructure evidence/book) — never the
-        # collated plane, which has no writer.
-        current_raw, price_source = await read_paths.read_live_price(
-            store, symbol.upper(), venue)
-        try:
-            current_dec = Decimal(str(current_raw))
-        except (InvalidOperation, ValueError, TypeError):
+        if not target_dec.is_finite():
+            return None, capability_log_entry(
+                cap.name, scope, "ok",
+                detail={"status": "refused", "reason": "target_price must be finite"},
+            )
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=_frozen_tick(symbol, venue, tick_size), postgres=postgres,
+        )
+        windowed = replay.inputs[0]
+        if not windowed:
             return None, capability_log_entry(
                 cap.name, scope, "ok",
                 detail={"status": "refused",
-                        "reason": "no_market_price: live projections carry no usable price"},
+                        "reason": "no_intervals: no captured events in window"},
             )
-        if current_dec <= 0:
+        from market_service.microstructure.microprice import mid
+        if replay.active_gap or windowed[-1].source_quality != "exact_feed":
             return None, capability_log_entry(
                 cap.name, scope, "ok",
-                detail={"status": "refused", "reason": "snapshot price non-positive"},
+                detail={"status": "refused",
+                        "reason": "latest_quote_unusable_or_capture_gap"},
             )
-        events, _dropped = await _read_replay_events(store, symbol, venue, postgres=postgres)
-        intervals = fm.replay_intervals(events, interval_ms=interval_seconds * 1_000)
+        current_dec = mid(windowed[-1].current)
+        price_source = "microstructure_mid"
+        intervals = fm.replay_intervals(
+            windowed, interval_ms=interval_seconds * 1_000,
+            degraded_spans=replay.spans,
+        )
         tick_dec = Decimal(_frozen_tick(symbol, venue, tick_size))
         try:
             result = fm.evaluate_scenario(
@@ -354,11 +418,12 @@ async def dispatch_calc_scenario_evaluate(
                         "fit_id": price_fit.fit_id},
             )
         result["price_source"] = price_source
+        result["anchor_ts_ms"] = windowed[-1].current.exchange_ts_ms
         result["units"] = {"price_unit": "ticks", "tick_size": str(tick_dec)}
         result["status"] = "evaluated_ok"
         result["forecast_result"] = fm.assemble_forecast_result(
             symbol=symbol, venue=venue,
-            generated_at_ms=events[-1].current.exchange_ts_ms if events else 0,
+            generated_at_ms=windowed[-1].current.exchange_ts_ms,
             scenario=result,
         ).to_dict()
         return result, capability_log_entry(
@@ -375,4 +440,3 @@ async def dispatch_calc_scenario_evaluate(
         return None, capability_log_entry(
             cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}",
         )
-

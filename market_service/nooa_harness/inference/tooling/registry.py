@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from market_service.interaction_plane.segments import SEGMENTS as INTERACTION_SEGMENTS
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 
 TOOL_NAMES: dict[str, str] = {

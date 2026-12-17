@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -381,6 +382,11 @@ async def run_output(
             'hypothesis_probabilities'),
         'statistical_chain': deterministic_state.get('statistical_chain'),
     }
+    _acq_material = deterministic_state.get('acquisition') or {}
+    if isinstance(_acq_material.get('target_hypothesis'), dict):
+        _material['target_hypothesis'] = _acq_material['target_hypothesis']
+    if isinstance(_acq_material.get('forecast_validity'), dict):
+        _material['forecast_validity'] = _acq_material['forecast_validity']
     _chain_line = chain_status(
         task_workflow['chain'], list(accumulated_tool_results))
     # Base-level instantiation (relaxed loop): the deterministic frame the
@@ -610,6 +616,12 @@ async def run_output(
         gate_status=gate_status, gate_reasons=list(gate_reasons),
         test_result=accumulated_tool_results.get("calc.hypothesis.test"),
     )
+    _target_hyp = (deterministic_state.get("acquisition") or {}).get("target_hypothesis")
+    if isinstance(_target_hyp, dict):
+        verdict_reason += (
+            "; target-first-passage hypothesis is unvalidated and pre-outcome; "
+            "resolve it against later exact midpoints with target replay"
+        )
     # Scenario refusal note (not a verdict — validation owns verdicts): when
     # the scenario tool refused, the reachability answer is unevaluated and
     # the reason carries the deterministic cause beside the gate reading.
@@ -628,6 +640,8 @@ async def run_output(
         k: v for k, v in accumulated_tool_results.items()
         if k.startswith("calc.") or k == "micro.fit_beta"
     }
+    if isinstance(_target_hyp, dict):
+        calculations["target_hypothesis"] = _target_hyp
     calculations["split_note"] = (
         "AD and OFI read as separate tools by the agent; final DeltaP is "
         "derived hypothesis, not shortcut"
@@ -704,6 +718,10 @@ async def run_output(
                 "correction_used": correction_used,
             },
         }
+        if isinstance(_acq_material.get("target_hypothesis"), dict):
+            _skeleton["target_hypothesis"] = _acq_material["target_hypothesis"]
+        if isinstance(_acq_material.get("forecast_validity"), dict):
+            _skeleton["forecast_validity"] = _acq_material["forecast_validity"]
         _material = None
         try:
             _material = answer_material_from_skeleton(_skeleton)
@@ -768,6 +786,18 @@ async def run_output(
     # Only the sink can acknowledge transport. Record writes are independent
     # bookkeeping: their failures must neither imply nor veto publication.
     context.set_terminal(deterministic_state, "pending_settlement")
+    _acq_state = deterministic_state.get("acquisition")
+    if isinstance(_acq_state, dict) and isinstance(_acq_state.get("forecast_validity"), dict):
+        _validity = dict(_acq_state["forecast_validity"])
+        _checked_ms = time.time_ns() // 1_000_000
+        try:
+            _expires_ms = int(_validity.get("expires_at_ms"))
+        except (TypeError, ValueError):
+            _expires_ms = _checked_ms
+        _validity["checked_at_ms"] = _checked_ms
+        _validity["status"] = "expired" if _checked_ms > _expires_ms else "current"
+        _acq_state["forecast_validity"] = _validity
+        deterministic_state["acquisition"] = _acq_state
     from ..projections import build_artifact_state as _project
     deterministic_state.update(_project(deterministic_state, controller))
     runtime_receipt = st.runtime.snapshot()

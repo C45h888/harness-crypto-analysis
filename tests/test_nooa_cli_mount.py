@@ -45,7 +45,7 @@ class NooaCliMountTests(unittest.TestCase):
         self.assertEqual(
             names,
             {"read", "scope", "memory", "microstructure", "inference",
-             "substrate-read", "substrate", "telemetry", "store", "poller"},
+             "substrate-read", "substrate", "telemetry", "store", "poller", "target"},
         )
 
     def test_mount_does_not_write_into_framework_package(self):

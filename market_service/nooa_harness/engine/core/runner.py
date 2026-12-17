@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -210,6 +211,31 @@ async def narrate_cycle(
     with accounting_scope():
         try:
             async with cycle_replay_tape():
+                from ...live_gate import evaluate_freshness, live_gate_enabled
+                if live_gate_enabled(getattr(engine, "settings", None)):
+                    from ...inference.tooling.replay_adapter import capture_replay_snapshot
+
+                    snapshot = await capture_replay_snapshot(
+                        engine.store, engine.symbol, engine.venue, postgres=engine.postgres)
+                    refusal = evaluate_freshness(
+                        snapshot,
+                        now_ms=int(snapshot.get("read_ts_ms") or time.time_ns() // 1_000_000),
+                        quote_max_age_ms=int(getattr(engine.settings, "micro_live_quote_max_age_ms", 10_000)),
+                        status_max_age_ms=int(getattr(engine.settings, "micro_live_status_max_age_ms", 20_000)),
+                    )
+                    if refusal is not None:
+                        state = {"task": task, "scenario": scenario,
+                                 "market_data_gate": refusal, "terminal": "market_data_refused"}
+                        artifact = await degraded_output(
+                            engine, state, [], f"market_data_refused: {refusal['reason']}",
+                            persist=False,
+                        )
+                        return await _mirror_cycle(engine, None, (artifact, {
+                            "task": task[:200] if task else None,
+                            "scenario": scenario,
+                            "terminal": "market_data_refused",
+                            "market_data_gate": refusal,
+                        }))
                 for receipt in OUTER_SEQUENCE:
                     st, ctx, completed = await _STAGE_RUNNERS[receipt.name](
                         engine, ctx, st, wake, wake_meta, task, scenario,

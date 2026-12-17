@@ -798,11 +798,30 @@ def envelope_digest(deterministic_state: dict[str, Any], cap: int = 4_000) -> st
                 else "not_run"
             ),
         }
+        target_hypothesis = _acq.get("target_hypothesis") if isinstance(_acq, dict) else None
+        if isinstance(target_hypothesis, dict):
+            digest["target_hypothesis"] = {
+                key: target_hypothesis.get(key)
+                for key in (
+                    "hypothesis_id", "symbol", "venue", "horizon", "direction",
+                    "as_of_ms", "expires_at_ms", "reference_price", "target_price",
+                    "invalidation_price", "prediction", "validation_status", "reason",
+                )
+                if key in target_hypothesis
+            }
+        forecast_validity = _acq.get("forecast_validity") if isinstance(_acq, dict) else None
+        if isinstance(forecast_validity, dict):
+            digest["forecast_validity"] = {
+                key: forecast_validity.get(key)
+                for key in ("as_of_ms", "horizon_ms", "expires_at_ms", "status")
+                if key in forecast_validity
+            }
     except Exception:
         digest = {"__truncated__": True, "reason": "unrenderable envelope; pull via read tools"}
     return bounded_prompt_json(
         digest, cap,
-        priority=("gate", "scenario_contract", "data_quality", "forecast", "task_directive_kind", "cadence"),
+        priority=("gate", "scenario_contract", "target_hypothesis", "forecast_validity",
+                  "data_quality", "forecast", "task_directive_kind", "cadence"),
     )
 
 
@@ -1356,5 +1375,4 @@ PHASE_GUIDANCE: dict[str, str] = {
            "calc.price.delta → … path for the ΔP. Return FINAL JSON: tool_calls=[], full summary/evidence/"
            "confidence/limitations/model_separation/hypothesis{H0,H1,evidence_refs}."),
 }
-
 

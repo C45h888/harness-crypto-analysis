@@ -10,6 +10,7 @@ from .history_adapter import (
     _tool_fit_beta,
 )
 from .replay_adapter import (
+    _forward_replay,
     _forward_replay_inputs,
     _read_windowed_events,
     _with_replay_cutoff,
@@ -46,6 +47,41 @@ def _fit_for_horizon(
     return fit, fit_native, regime
 
 
+def _fit_for_horizon_cached(
+    replay: Any, pairs: Any, symbol: str, venue: str, horizon_ms: int,
+) -> tuple[Any, Any, str]:
+    """Use the cycle's native fit cache; bridged fits are pure functions of it."""
+    import market_service.microstructure as fm
+
+    regime = require_supported(horizon_ms)
+    source_ms = int(horizon_ms) if regime == "native" else max(NATIVE_HORIZONS_MS)
+    native = replay.native_fits.get(source_ms)
+    if native is None:
+        native, _used = fm.fit_forward_ols(
+            pairs, symbol=symbol, venue=venue, horizon_ms=source_ms)
+        replay.native_fits[source_ms] = native
+    if regime == "native":
+        return native, native, regime
+    bridged = replay.bridged_fits.get(int(horizon_ms))
+    if bridged is None:
+        bridged = bridge_forward_fit(native, int(horizon_ms))
+        replay.bridged_fits[int(horizon_ms)] = bridged
+    return bridged, native, regime
+
+
+def _calibration_cached(replay: Any, fit_native: Any, pairs: Any, theta: Any) -> dict[str, Any]:
+    import market_service.microstructure as fm
+
+    key = (fit_native.fit_id, str(theta) if theta is not None else "")
+    cached = replay.calibrations.get(key)
+    if cached is None:
+        cached = fm.calibration_report(fit_native, pairs, theta_ticks=theta)
+        replay.calibrations[key] = cached
+        while len(replay.calibrations) > 16:
+            replay.calibrations.popitem(last=False)
+    return dict(cached)
+
+
 def _horizon_refusal(cap_name: str, scope: dict[str, Any], exc: UnsupportedHorizonError):
     """Structured refusal for an unevaluable horizon — names the domain."""
     return None, capability_log_entry(cap_name, scope, "ok", detail={
@@ -72,24 +108,26 @@ async def _forward_core(
     import market_service.microstructure as fm
 
     frozen = _frozen_tick(symbol, venue, tick_size)
-    windowed, vectors, _mids, pairs, join_log = await _forward_replay_inputs(
+    replay = await _forward_replay(
         store, symbol, venue, window_minutes=window_minutes, tick_size=frozen,
         postgres=postgres)
+    windowed, vectors, _mids, pairs, join_log = replay.inputs
     if not windowed or not vectors:
         raise ValueError("no forward observation window")
-    fit, fit_native, regime = _fit_for_horizon(
-        pairs, symbol, venue, horizon_ms)
+    fit, fit_native, regime = _fit_for_horizon_cached(
+        replay, pairs, symbol, venue, horizon_ms)
     x = vectors[-1]
     theta = Decimal(str(theta_ticks)) if theta_ticks is not None else None
     # Calibration is measured at the SOURCE horizon (it scores in-window
     # labels, which only native horizons have); the bridged fit carries the
     # scaled sigma/se downstream.
-    calibration = fm.calibration_report(fit_native, pairs, theta_ticks=theta)
+    calibration = _calibration_cached(replay, fit_native, pairs, theta)
     return {"windowed": windowed, "vectors": vectors, "pairs": pairs,
             "join_log": join_log, "fit": fit, "fit_native": fit_native,
             "horizon_regime": regime, "x": x,
             "calibration": calibration, "theta": theta,
-            "tick_size": frozen}
+            "tick_size": frozen, "active_gap": replay.active_gap,
+            "spans": replay.spans}
 
 
 @_with_replay_cutoff
@@ -98,18 +136,18 @@ async def dispatch_calc_feature_build(
     postgres: Any | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Tool: calc.feature.build — xt-v2 vector from the latest event window."""
-    from market_service.microstructure.fitting_route_c import replay_forward_features
-
     cap = CAPABILITIES["calc.feature.build"]
     scope = {"symbol": symbol.upper(), "venue": venue, "window_minutes": window_minutes}
     try:
         cap.validate_scope(symbol, venue)
-        events, windowed, _start, _end, _dropped = await _read_windowed_events(
-            store, symbol, venue, window_minutes=window_minutes, postgres=postgres)
-        if not events:
+        tick_size = _frozen_tick(symbol, venue, None)
+        replay = await _forward_replay(
+            store, symbol, venue, window_minutes=window_minutes,
+            tick_size=tick_size, postgres=postgres)
+        windowed, vectors = replay.inputs[0], replay.inputs[1]
+        if not windowed:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no events in ledger"})
-        vectors, _ = replay_forward_features(windowed, symbol=symbol, venue=venue)
         if not vectors:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no forward feature vectors"})
@@ -178,14 +216,16 @@ async def dispatch_calc_forward_fit(
     try:
         cap.validate_scope(symbol, venue)
         tick_size = _frozen_tick(symbol, venue, tick_size)
-        windowed, vecs, mids, pairs, _join_log = await _forward_replay_inputs(
+        replay = await _forward_replay(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
+        windowed, vecs, mids, pairs, _join_log = replay.inputs
         if not windowed:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no events in ledger"})
         try:
-            fit, _fit_native, regime = _fit_for_horizon(pairs, symbol, venue, horizon_ms)
+            fit, _fit_native, regime = _fit_for_horizon_cached(
+                replay, pairs, symbol, venue, horizon_ms)
         except UnsupportedHorizonError as uhex:
             return _horizon_refusal(cap.name, scope, uhex)
         except ValueError as vex:
@@ -250,7 +290,6 @@ async def dispatch_calc_forward_scenario(
     from decimal import Decimal
 
     import market_service.microstructure as fm
-    from market_service.runtime import read_paths
     cap = CAPABILITIES["calc.forward.scenario"]
     scope = {"symbol": symbol.upper(), "venue": venue, "horizon_ms": horizon_ms}
     try:
@@ -271,11 +310,13 @@ async def dispatch_calc_forward_scenario(
         except ValueError as vex:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": str(vex), "fit_id": fit.fit_id})
-        spot_raw, _price_source = await read_paths.read_live_price(
-            store, symbol.upper(), venue)
-        if spot_raw is None:
+        windowed = core["windowed"]
+        if core["active_gap"] or not windowed or windowed[-1].source_quality != "exact_feed":
             return None, capability_log_entry(cap.name, scope, "ok",
-                detail={"status": "refused", "reason": "no_market_price"})
+                detail={"status": "refused",
+                        "reason": "latest_quote_unusable_or_capture_gap"})
+        from market_service.microstructure.microprice import mid
+        spot_raw = mid(windowed[-1].current)
         try:
             out = fm.evaluate_forward_scenario(fit, x, spot_price=Decimal(str(spot_raw)),
                 targets=[Decimal(str(t)) for t in (targets or [])],
@@ -285,6 +326,8 @@ async def dispatch_calc_forward_scenario(
         except ValueError as vex:
             return None, capability_log_entry(cap.name, scope, "ok",
                 detail={"status": "refused", "reason": str(vex), "fit_id": fit.fit_id})
+        out = {**out, "anchor_ts_ms": windowed[-1].current.exchange_ts_ms,
+               "anchor_source": "microstructure_mid"}
         return out, capability_log_entry(cap.name, scope, "ok",
             detail={"fit_id": fit.fit_id, "horizon_ms": horizon_ms})
     except CapabilityDenied as exc:
@@ -308,20 +351,21 @@ async def dispatch_calc_forward_forecast(
     try:
         cap.validate_scope(symbol, venue)
         tick_size = _frozen_tick(symbol, venue, tick_size)
-        windowed, vectors, _mids, pairs, join_log = await _forward_replay_inputs(
+        replay = await _forward_replay(
             store, symbol, venue, window_minutes=window_minutes, tick_size=tick_size,
             postgres=postgres)
+        windowed, vectors, _mids, pairs, join_log = replay.inputs
         if not windowed or not vectors:
             return None, capability_log_entry(
                 cap.name, scope, "ok",
                 detail={"status": "refused", "reason": "no forward observation window"},
             )
-        fit, fit_native, horizon_regime = _fit_for_horizon(
-            pairs, symbol, venue, horizon_ms)
+        fit, fit_native, horizon_regime = _fit_for_horizon_cached(
+            replay, pairs, symbol, venue, horizon_ms)
         x = vectors[-1]
         # Calibration scores in-window labels: measured at the source
         # horizon, consumed beside the bridged fit.
-        calibration = fm.calibration_report(fit_native, pairs)
+        calibration = _calibration_cached(replay, fit_native, pairs, None)
         distribution: dict[str, Any] | None = None
         if fit.status in ("validated", "provisional"):
             try:
@@ -376,4 +420,3 @@ async def dispatch_calc_forward_forecast(
         return None, capability_log_entry(
             cap.name, scope, "error", detail=f"{type(exc).__name__}: {exc}",
         )
-

@@ -301,7 +301,7 @@ class PriceDeltaToolTests(unittest.TestCase):
             {"symbol": "BTCUSDT", "venue": "spot"},
         ))
         self.assertIsNotNone(result)
-        self.assertEqual(result["ofi_source"], "latest_interval")
+        self.assertEqual(result["ofi_source"], "latest_closed_exact_interval")
 
     def test_legacy_name_still_dispatches_numeric(self):
         result, log = _run(execute_tool(
