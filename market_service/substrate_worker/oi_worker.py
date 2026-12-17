@@ -30,7 +30,7 @@ from market_service.calculations.substrates.positioning import (
     oi_long_short_decomposition,
     oi_weighted_contracts,
 )
-from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision, SUBSTRATE_STATE_SCHEMA_VERSION
+from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision
 from market_service.substrate_worker.core import SubstrateWorkerCore
 
 # OI move threshold — the deterministic_signals open_interest_shift rule
@@ -124,110 +124,6 @@ class OiWorker(SubstrateWorkerCore):
     # staleness 300s.
     # ------------------------------------------------------------------
 
-    async def decide(
-        self,
-        rows: list[dict[str, Any]],
-        now_ms: int,
-        *,
-        ws_rows: list[dict[str, Any]] | None = None,
-        recovery: bool = False,
-    ) -> None:
-        """OiWorker: OI move >= 1% vs last state; derivative-cache-gated."""
-        last_state = await self._read_own_state()
-        if last_state is not None:
-            try:
-                seen_version = int(last_state.get("schema_version") or 0)
-            except (TypeError, ValueError):
-                seen_version = 0
-            if seen_version != SUBSTRATE_STATE_SCHEMA_VERSION:
-                last_state = None
-
-        ws_rows = ws_rows or []
-        arrival = bool(rows)
-
-        # L4 — cold start: data arrived but no usable prior projection.
-        if last_state is None:
-            if not arrival:
-                return
-            decision = TriggerDecision(fired=True, source="cold_start",
-                                       predicates={"consumed_entries": len(rows)})
-            await self._fire(decision, last_state, now_ms, high_water=self._high_water(rows))
-            return
-
-        # L4 — capture recovery (gap/reconnecting -> running) bypasses cooldown.
-        if recovery:
-            decision = TriggerDecision(fired=True, source="recovery",
-                                       predicates={"transition": "gap/reconnecting->running"})
-            await self._fire(decision, last_state, now_ms, high_water=self._high_water(rows))
-            return
-
-        # L3 — staleness override (hygiene, bypasses cooldown).
-        computed_at = last_state.get("computed_at_ms")
-        age_ms = (now_ms - int(computed_at)) if isinstance(computed_at, (int, float)) else None
-        if age_ms is not None and age_ms > self.staleness_s * 1_000:
-            decision = TriggerDecision(
-                fired=True, source="staleness",
-                predicates={"age_ms": age_ms, "staleness_s": self.staleness_s},
-            )
-            await self._fire(decision, last_state, now_ms, high_water=self._high_water(rows))
-            return
-
-        # L3 — window rollover.
-        rollover = self._rollover_decision(rows)
-        if rollover is not None:
-            await self._fire(rollover, last_state, now_ms, high_water=self._high_water(rows))
-            return
-
-        # L1 — arrival gate: no new entries, no window build, no probe.
-        if not arrival:
-            return
-
-        # Stage-one screen (ns.read discipline): the probe inputs for
-        # this worker are point-in-time (latest snapshot + last state),
-        # so run the SAME probe on latest-only state first. Quiet screen
-        # skips the heavy window materialization entirely; a firing screen
-        # proceeds to the full window + confirming probe below. Zero miss
-        # risk: screen and probe read identical inputs here.
-        latest = await self.store.read("raw.latest", ids={"symbol": self.symbol})
-        if latest is not None and not await self.screen(latest, last_state, now_ms):
-            self._last_dormant_reason = "screen: latest state shows no likely flip"
-            return
-
-        window = await self._cached_evidence(now_ms)
-        deriv_reason = await self._attach_derivatives(window, now_ms)
-        if deriv_reason is not None:
-            self._last_dormant_reason = deriv_reason
-            return
-        self._last_dormant_reason = None
-        profile = type(self).CADENCE
-        min_depth = profile.min_book_depth if profile is not None else 1
-        min_trades = profile.min_trade_count if profile is not None else 0
-        if min_depth > 1 or min_trades > 0:
-            fut_book = (window.get("futures") or {}).get("order_book") or {}
-            book_depth = max(len(fut_book.get("bids") or []), len(fut_book.get("asks") or []))
-            coverage = window.get("coverage") or {}
-            trade_count = (
-                ((coverage.get("spot_trades") or {}).get("trade_count") or 0)
-                + ((coverage.get("futures_trades") or {}).get("trade_count") or 0)
-            )
-            if book_depth < min_depth or trade_count < min_trades:
-                self._last_dormant_reason = (
-                    f"insufficient_inputs: book_depth={book_depth} "
-                    f"(min {min_depth}) trade_count={trade_count} (min {min_trades})"
-                )
-                return
-        self._last_dormant_reason = None
-
-        decision = self.probe(window, last_state, now_ms)
-        if not decision.fired:
-            return
-        # Cooldown gates ONLY probe-source fires.
-        if self._last_fire_ms is not None:
-            if now_ms - self._last_fire_ms < self.cooldown_s * 1_000:
-                return
-        # Evidence-once: thread the probe snapshot into compute.
-        await self._fire(decision, last_state, now_ms, high_water=self._high_water(rows),
-                         evidence=window)
     async def screen(
         self, latest: dict[str, Any], last_state: dict[str, Any] | None, now_ms: int,
     ) -> bool:

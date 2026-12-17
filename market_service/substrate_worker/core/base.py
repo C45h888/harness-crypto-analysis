@@ -418,6 +418,15 @@ class SubstrateBase:
         if not arrival:
             return
 
+        # Stage-one screen: workers that own a latest-only predicate get a
+        # cheap read before the heavy window materialization. Workers that
+        # keep the base default (always True) skip the extra read entirely.
+        if type(self).screen is not SubstrateBase.screen:
+            latest = await self.store.read("raw.latest", ids={"symbol": self.symbol})
+            if latest is not None and not await self.screen(latest, last_state, now_ms):
+                self._last_dormant_reason = "screen: latest state shows no likely flip"
+                return
+
         # Probe path uses the shared cached evidence (one build per TTL slice).
         window = await self._cached_evidence(now_ms)
         deriv_reason = await self._attach_derivatives(window, now_ms)
@@ -448,7 +457,9 @@ class SubstrateBase:
                 return
         self._last_dormant_reason = None
 
-        decision = self.probe(window, last_state, now_ms)
+        seed, artifacts = self._prepare_decision_inputs(window, last_state, now_ms)
+        decision = (self.probe(window, last_state, now_ms, seed=seed)
+                    if seed is not None else self.probe(window, last_state, now_ms))
         if not decision.fired:
             return
         # Cooldown gates ONLY probe-source fires.
@@ -457,7 +468,21 @@ class SubstrateBase:
                 return
         # Evidence-once: thread the probe snapshot into compute.
         await self._fire(decision, last_state, now_ms, high_water=self._high_water(rows or ws_rows),
-                         evidence=window)
+                         evidence=window, artifacts=artifacts)
+
+    def _prepare_decision_inputs(
+        self,
+        window: dict[str, Any],
+        last_state: dict[str, Any] | None,
+        now_ms: int,
+    ) -> tuple[dict[str, Any] | None, ArtifactBundle | None]:
+        """Optional worker hook: (probe seed, precomputed artifact bundle).
+
+        Workers that derive an expensive value that BOTH the probe and the
+        compute step consume (DELTA) do it once here and thread it through
+        (`probe(seed=...)` + `_fire(artifacts=...)`). Default: nothing.
+        """
+        return None, None
 
     async def _handle_rows(
         self,
