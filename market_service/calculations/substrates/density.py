@@ -10,6 +10,7 @@ asks (Binance depth shape). All functions are pure and deterministic.
 
 from __future__ import annotations
 
+import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -225,4 +226,117 @@ def keystone_trade_intensity(
             "count": len(wide_aggressive_buys),
             "notional": sum(r["notional"] for r in wide_aggressive_buys),
         },
+    }
+
+def cluster_price_levels(
+    prices: Iterable[float],
+    gap: float = 0.05,
+) -> dict[str, Any]:
+    """Group price levels into clusters separated by at most ``gap``.
+
+    Pure geometry over a price set — used to read how many distinct magnets
+    the top density windows carry and how wide they spread. Returns the
+    clusters, their count, the overall band, the widest spread and the mean
+    centre. An empty input returns an empty, non-fabricated result.
+    """
+    if gap < 0:
+        raise ValueError("gap must be non-negative")
+    values = sorted({float(p) for p in prices if p is not None})
+    clusters: list[list[float]] = []
+    for price in values:
+        if clusters and abs(price - clusters[-1][-1]) <= gap:
+            clusters[-1].append(price)
+        else:
+            clusters.append([price])
+    band = (min(values), max(values)) if values else (None, None)
+    return {
+        "clusters": clusters,
+        "count": len(clusters),
+        "band": {"lo": band[0], "hi": band[1]},
+        "spread": (max(values) - min(values)) if len(values) >= 2 else None,
+        "centre": statistics.fmean(values) if values else None,
+    }
+
+
+def combined_book_walls(
+    spot_bids: Iterable[Sequence[float]],
+    spot_asks: Iterable[Sequence[float]],
+    fut_bids: Iterable[Sequence[float]],
+    fut_asks: Iterable[Sequence[float]],
+    mid: float | None,
+    *,
+    min_notional: float = 150_000.0,
+    ratio_floor: float = 3.0,
+    band_pct: float = 0.05,
+    window: int = 20,
+) -> dict[str, list[dict[str, Any]]]:
+    """Defended levels on the COMBINED spot+futures book, per side.
+
+    A level qualifies when it sits within ``band_pct`` of ``mid``, carries at
+    least ``min_notional`` of resting notional, and its quantity is at least
+    ``ratio_floor`` times the median of the surrounding ``window`` levels on
+    the same side (the local-ratio test that separates a defended level from
+    ambient depth). Each row reports the venue split so a reader can see
+    whether spot or futures carries the level.
+
+    Pure and deterministic. A missing/non-positive ``mid`` returns empty
+    lists — never a fabricated wall.
+    """
+    empty: dict[str, list[dict[str, Any]]] = {"bids": [], "asks": []}
+    if mid is None or mid <= 0:
+        return empty
+
+    def _pairs(levels: Iterable[Sequence[float]]) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for row in levels or ():
+            try:
+                out.append((float(row[0]), float(row[1])))
+            except (TypeError, ValueError, IndexError, TypeError):
+                continue
+        return out
+
+    def _side(
+        spot: Iterable[Sequence[float]],
+        fut: Iterable[Sequence[float]],
+        *,
+        bid: bool,
+    ) -> list[dict[str, Any]]:
+        spot_map = {p: q for p, q in _pairs(spot)}
+        fut_map = {p: q for p, q in _pairs(fut)}
+        book = {p: spot_map.get(p, 0.0) + fut_map.get(p, 0.0)
+                for p in set(spot_map) | set(fut_map)}
+        if not book:
+            return []
+        prices = sorted(book, reverse=bid)
+        quantities = [book[p] for p in prices]
+        rows: list[dict[str, Any]] = []
+        for i, price in enumerate(prices):
+            if not (-band_pct <= (price - mid) / mid <= band_pct):
+                continue
+            qty = book[price]
+            notional = price * qty
+            if notional < min_notional:
+                continue
+            local = quantities[max(0, i - window):i + window] or quantities
+            median = statistics.median(local)
+            ratio = (qty / median) if median and median > 0 else None
+            if ratio is None or ratio < ratio_floor:
+                continue
+            spot_qty = spot_map.get(price, 0.0)
+            fut_qty = fut_map.get(price, 0.0)
+            rows.append({
+                "price": price,
+                "qty": qty,
+                "notional": notional,
+                "spot_qty": spot_qty,
+                "fut_qty": fut_qty,
+                "spot_pct": (100.0 * spot_qty / qty) if qty else 0.0,
+                "ratio": ratio,
+            })
+        rows.sort(key=lambda item: (-item["notional"], -item["price"]))
+        return rows
+
+    return {
+        "bids": _side(spot_bids, fut_bids, bid=True),
+        "asks": _side(spot_asks, fut_asks, bid=False),
     }

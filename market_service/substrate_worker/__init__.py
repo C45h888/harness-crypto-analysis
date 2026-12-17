@@ -20,6 +20,7 @@ the information pipeline is continuously warm instead of computed on pull.
 
 from __future__ import annotations
 
+from market_service.substrate_worker.absorption_worker import AbsorptionWorker
 from market_service.substrate_worker.anchors_worker import AnchorsWorker
 from market_service.substrate_worker.core import SubstrateWorkerCore
 from market_service.substrate_worker.delta_worker import DeltaWorker
@@ -27,6 +28,7 @@ from market_service.substrate_worker.density_worker import DensityWorker
 from market_service.substrate_worker.ladders_worker import LaddersWorker
 from market_service.substrate_worker.large_print_worker import LargePrintWorker
 from market_service.substrate_worker.migration_worker import MigrationWorker
+from market_service.substrate_worker.ofi_windows_worker import OfiWindowsWorker
 from market_service.substrate_worker.oi_worker import OiWorker
 from market_service.substrate_worker.signals_worker import SignalsWorker
 from market_service.substrate_worker.tape_worker import TapeWorker
@@ -49,16 +51,21 @@ WORKER_REGISTRY: dict[str, type[SubstrateWorkerCore]] = {
     "technicals": TechnicalsWorker,
     "tiers": TiersWorker,
     "volume_profile": VolumeProfileWorker,
+    # Microstructure-stream aggregators that had no projecting owner.
+    "absorption": AbsorptionWorker,
+    "ofi_windows": OfiWindowsWorker,
 }
 
 __all__ = [
     "WORKER_REGISTRY",
+    "AbsorptionWorker",
     "AnchorsWorker",
     "DeltaWorker",
     "DensityWorker",
     "LaddersWorker",
     "LargePrintWorker",
     "MigrationWorker",
+    "OfiWindowsWorker",
     "OiWorker",
     "SignalsWorker",
     "SubstrateWorkerCore",

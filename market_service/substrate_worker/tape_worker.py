@@ -28,6 +28,7 @@ from market_service.calculations.substrates.tape import (
     bucketed_cvd,
     cvd_series_corr,
     microprice_skew_bps,
+    price_bucketed_flow,
     spot_turnover_share,
     summarize,
 )
@@ -85,6 +86,19 @@ def _window_s(evidence: dict[str, Any]) -> int:
         return max(60, int(evidence.get("fetch_window_ms") or 900_000) // 1_000)
     except (TypeError, ValueError):
         return 900
+
+
+def _newest_ts(trades: Any) -> int:
+    """Newest trade timestamp in ms (0 when absent — no window cutoff)."""
+    newest = 0
+    for row in trades or ():
+        if not isinstance(row, dict):
+            continue
+        try:
+            newest = max(newest, int(row.get("ts") or 0))
+        except (TypeError, ValueError):
+            continue
+    return newest
 
 
 class TapeWorker(SubstrateWorkerCore):
@@ -350,6 +364,17 @@ class TapeWorker(SubstrateWorkerCore):
                                                window_s=window_s),
             "spot_turnover_share": spot_turnover_share(spot_notional, fut_notional),
             "fut_microprice_skew_bps": microprice_skew_bps(spot_bids, spot_asks),
+            # Awakened substrate function (gold decomposition, phase 1):
+            # level-by-level absorption — which price steps are defended or
+            # broken, per venue. Same substrate module; purity unchanged.
+            "futures_price_bucketed_flow": price_bucketed_flow(
+                fut_trades, window_s=window_s,
+                now_ts=_newest_ts(fut_trades),
+            ),
+            "spot_price_bucketed_flow": price_bucketed_flow(
+                spot_trades, window_s=window_s,
+                now_ts=_newest_ts(spot_trades),
+            ),
         }
         # Phase A — fold-native horizon outputs: per-horizon per-venue
         # CVD proxy (buy_notional − sell_notional over the trailing

@@ -153,7 +153,10 @@ class ComputeShapeTests(unittest.TestCase):
         self.assertEqual(
             set(out),
             {"fut_keystone", "spot_keystone", "fut_top_density_bids",
-             "fut_significant_levels", "keystone_trade_intensity"},
+             "fut_significant_levels", "keystone_trade_intensity",
+             # Awakened substrate views (gold decomposition, phase 1).
+             "zone_depth", "zone_ratio_grid", "zone_buy_sell",
+             "book_walls", "magnet_clusters"},
         )
 
     def test_keystone_shape_with_ask_alias(self):

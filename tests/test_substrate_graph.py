@@ -6,16 +6,13 @@ Pins the invariants of the DECOMPOSED calculation layer:
    pure-math single-responsibility modules, composed only by the
    orchestrator (calculations.composition).
 2. The analysis layer does NOT import calculation modules at module scope
-   (the layer violation is cut); ``analysis.market`` is the documented
-   composition root (same class as ``calculations.composition``) and is exempt.
+   (the layer violation is cut).
 3. Every section in GROUP_MAP is declared in SUBSTRATE_GRAPH, and every
    substrate named in the graph exists as a real module.
 4. ``run_calculations`` / ``run_analysis`` emit ``substrate_provenance``
    keyed by section id, restricted to the sections that actually ran.
-5. ``GroupEnvelope`` carries the provenance through to_dict/from_mapping.
-6. The legacy module paths (calculations.*, analysis.wall_migration tier
-   seam) resolve to the SAME objects as the substrates (move-don't-rewrite:
-   byte-level identity, not copies).
+6. The legacy analysis.wall_migration tier seam resolves to the SAME objects
+   as the substrates (move-don't-rewrite: byte-level identity, not copies).
 """
 
 from __future__ import annotations
@@ -30,16 +27,13 @@ SUBSTRATE_DIR = ROOT / "market_service" / "calculations" / "substrates"
 ANALYSIS_DIR = ROOT / "market_service" / "analysis"
 
 # Modules that are allowed module-scope imports from the calculation layer:
-#  - COMPOSITION_ROOTS: assemble raw evidence into a full product (same class
-#    as calculations.composition) — currently only the standalone analyzer/CLI.
 #  - COMPAT_SEAMS: DEPRECATED re-export seams that exist ONLY so historical
-#    import paths keep working after decomposition (same pattern as
-#    market_service/signals.py); new code must import from the substrate
-#    package.
-COMPOSITION_ROOTS = {"market.py"}
+#    import paths keep working after decomposition. New code must import
+#    from the substrate package. (The legacy calculation compat shims and
+#    the standalone analyzer — the only COMPOSITION_ROOT — are gone.)
 COMPAT_SEAMS = {"wall_migration.py", "oi.py"}
 
-_IMPORT_EXEMPT = COMPOSITION_ROOTS | COMPAT_SEAMS
+_IMPORT_EXEMPT = COMPAT_SEAMS
 
 
 def _substrate_modules() -> list[Path]:
@@ -201,39 +195,6 @@ class SubstrateProvenanceTests(unittest.TestCase):
         self.assertNotIn("open_interest", prov)
 
 
-class GroupEnvelopeProvenanceTests(unittest.TestCase):
-    """Hard rule 5: the interpretation plane carries provenance end-to-end."""
-
-    def test_group_envelope_provenance_roundtrip(self):
-        from market_service.nooa_harness.contracts import GroupEnvelope
-        env = GroupEnvelope(
-            kind="flow",
-            symbol="SOLUSDT",
-            status="healthy",
-            generated_at="2026-09-04T00:00:00+00:00",
-            run_id="run-1",
-            window_minutes=15,
-            coverage={},
-            calculations={},
-            analysis={},
-            substrate_provenance={"flow": ("tape",), "delta": ("delta",)},
-        )
-        d = env.to_dict()
-        self.assertEqual(d["substrate_provenance"], {"flow": ("tape",), "delta": ("delta",)})
-        restored = GroupEnvelope.from_mapping(d)
-        self.assertEqual(restored.substrate_provenance, {"flow": ("tape",), "delta": ("delta",)})
-
-    def test_group_envelope_default_provenance(self):
-        from market_service.nooa_harness.contracts import GroupEnvelope
-        env = GroupEnvelope(
-            kind="wall", symbol="SOLUSDT", status="healthy",
-            generated_at="x", run_id="r", window_minutes=15,
-            coverage={}, calculations={}, analysis={},
-        )
-        self.assertEqual(env.substrate_provenance, {})
-        self.assertEqual(env.to_dict()["substrate_provenance"], {})
-
-
 class LegacySeamIdentityTests(unittest.TestCase):
     """Hard rule 6: legacy paths resolve to the SAME objects as the substrates."""
 
@@ -247,32 +208,6 @@ class LegacySeamIdentityTests(unittest.TestCase):
             f"{legacy_expr} is not the same object as {substrate_expr} "
             f"(move-don't-rewrite violated)",
         )
-
-    def test_flow_seam_identity(self):
-        for attr in ("summarize", "bucketed_cvd", "cvd_series_corr",
-                     "microprice_skew_bps", "price_bucketed_flow"):
-            self._assert_identity(f"market_service.calculations.flow.{attr}",
-                                  f"market_service.calculations.substrates.tape.{attr}")
-
-    def test_orderbook_seam_identity(self):
-        for attr in ("find_keystone", "zone_ratio_grid", "hourly_keystone_migration",
-                     "keystone_bid_stack", "ask_wall_ladder", "derive_round_anchors"):
-            self._assert_identity(f"market_service.calculations.orderbook.{attr}",
-                                  f"market_service.calculations.substrates.density.{attr}"
-                                  if attr in ("find_keystone", "zone_ratio_grid")
-                                  else f"market_service.calculations.substrates.migration.{attr}"
-                                  if attr == "hourly_keystone_migration"
-                                  else f"market_service.calculations.substrates.ladders.{attr}"
-                                  if attr in ("keystone_bid_stack", "ask_wall_ladder")
-                                  else f"market_service.calculations.substrates.anchors.{attr}")
-
-    def test_technical_seam_identity(self):
-        for attr in ("ema_series", "atr_pct_from_klines"):
-            self._assert_identity(f"market_service.calculations.technical.{attr}",
-                                  f"market_service.calculations.substrates.technicals.{attr}")
-        for attr in ("tiered_large_flow", "seller_aggression_classify"):
-            self._assert_identity(f"market_service.calculations.technical.{attr}",
-                                  f"market_service.calculations.substrates.large_print.{attr}")
 
     def test_oi_positioning_seam_identity(self):
         for attr in ("find_walls", "oi_weighted_contracts",

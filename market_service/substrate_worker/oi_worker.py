@@ -27,6 +27,7 @@ from market_service.calculations.substrates.positioning import (
     find_walls,
     oi_implied_value,
     oi_inflow_outflow,
+    oi_long_short_decomposition,
     oi_weighted_contracts,
 )
 from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision, SUBSTRATE_STATE_SCHEMA_VERSION
@@ -324,4 +325,11 @@ class OiWorker(SubstrateWorkerCore):
             "implied_value": oi_implied_value(implied_rows),
             "raw_open_interest": oi_float,
             "bars_available": len(oi_series),
+            # Awakened substrate function (gold decomposition, phase 1): the
+            # long/short decomposition of the OI change against this worker's
+            # own previous projection. Null on a cold start — never fabricated.
+            "oi_decomposition": oi_long_short_decomposition(
+                weighted,
+                (evidence.get("own_last_output") or {}).get("weighted_contracts"),
+            ),
         }

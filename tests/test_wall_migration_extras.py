@@ -150,7 +150,7 @@ class TestPipelineWiring:
     """Verify the wired legacy-parity signals are emitted by _adapt_wall_migration."""
 
     def _evidence(self):
-        from market_service.nooa_harness.pipeline import _adapt_wall_migration
+        from market_service.calculations.composition import _adapt_wall_migration
         bids = [[float(p), f] for p, f in [(100.00, 50), (99.80, 40), (99.70, 30),
                                            (99.85, 60), (99.60, 20)]]
         asks = [[float(p), f] for p, f in [(100.20, 30), (100.30, 80), (100.40, 50),
@@ -170,7 +170,7 @@ class TestPipelineWiring:
         }
 
     def test_new_wall_keys_present(self):
-        from market_service.nooa_harness.pipeline import _adapt_wall_migration
+        from market_service.calculations.composition import _adapt_wall_migration
         evidence = self._evidence()
         out = _adapt_wall_migration(evidence, [], {}, None,
                                     orderbook={"fut_keystone": {"keystone": 99.80}},

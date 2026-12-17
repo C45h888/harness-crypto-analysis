@@ -20,10 +20,13 @@ substrates it reads. Spec: docs/ANALYSIS_WORKER_SPEC.md.
 
 from __future__ import annotations
 
+from market_service.analysis_worker.auction_worker import AuctionWorker
 from market_service.analysis_worker.core import AnalysisPlaneMixin
 from market_service.analysis_worker.demand_worker import DemandWorker
+from market_service.analysis_worker.floor_ledger_worker import FloorLedgerWorker
 from market_service.analysis_worker.liquidation_worker import LiquidationWorker
 from market_service.analysis_worker.oi_analysis_worker import OIAnalysisWorker
+from market_service.analysis_worker.path_absorption_worker import PathAbsorptionWorker
 from market_service.analysis_worker.regime_worker import RegimeWorker
 from market_service.analysis_worker.stage_worker import StageWorker
 from market_service.analysis_worker.wall_migration_worker import WallMigrationWorker
@@ -37,11 +40,21 @@ ANALYSIS_WORKER_REGISTRY: dict[str, type] = {
     "liquidation": LiquidationWorker,
     "demand": DemandWorker,
     "stage": StageWorker,
+    # Domains that had a pure module but no projecting owner. The
+    # microstructure-stream aggregators (OFI windows, absorption) live in the
+    # CALCULATION plane — they read raw evidence, so they are not reductions
+    # of substrate state.
+    "path_absorption": PathAbsorptionWorker,
+    "auction": AuctionWorker,
+    "floor_ledger": FloorLedgerWorker,
 }
 
 __all__ = [
     "ANALYSIS_WORKER_REGISTRY",
     "AnalysisPlaneMixin",
+    "AuctionWorker",
+    "FloorLedgerWorker",
+    "PathAbsorptionWorker",
     "RegimeWorker",
     "WallMigrationWorker",
     "OIAnalysisWorker",

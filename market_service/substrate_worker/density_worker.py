@@ -28,10 +28,15 @@ from __future__ import annotations
 from typing import Any
 
 from market_service.calculations.substrates.density import (
+    cluster_price_levels,
+    combined_book_walls,
     find_keystone,
     keystone_trade_intensity,
     significant_levels,
     top_density_windows,
+    zone_buy_sell,
+    zone_depth,
+    zone_ratio_grid,
 )
 from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision, SUBSTRATE_STATE_SCHEMA_VERSION
 from market_service.substrate_worker.core import SubstrateWorkerCore
@@ -63,6 +68,19 @@ def _mid(bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> fl
     if asks:
         return asks[0][0]
     return None
+
+
+def _zone_band(mid: float, wide: dict[str, Any] | None) -> tuple[float, float]:
+    """Price band for the awakened zone views.
+
+    Prefers the keystone wide defence band; falls back to the density window
+    width around ``mid``. Deterministic — never a fabricated band.
+    """
+    lo = (wide or {}).get("lo")
+    hi = (wide or {}).get("hi")
+    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and hi > lo:
+        return float(lo), float(hi)
+    return mid - TOP_DENSITY_WIDTH, mid + TOP_DENSITY_WIDTH
 
 
 def _enrich_fut_keystone(keystone: dict[str, Any], asks: list[list[float]]) -> dict[str, Any]:
@@ -388,6 +406,22 @@ class DensityWorker(SubstrateWorkerCore):
                 else None
             ),
         }
+        # Awakened substrate functions (gold decomposition, phase 1): the
+        # zone geometry and the combined-book wall / magnet views. Same
+        # substrate module — the one-substrate purity rule is unchanged.
+        zone_lo, zone_hi = _zone_band(mid, kz_wide)
+        fut_book_dict = {"bids": fut_bids_raw, "asks": fut_asks_raw}
+        out["zone_depth"] = zone_depth(fut_book_dict, zone_lo, zone_hi)
+        out["zone_ratio_grid"] = zone_ratio_grid(fut_book_dict, zone_lo, zone_hi)
+        out["zone_buy_sell"] = zone_buy_sell(trades, zone_lo, zone_hi)
+        out["book_walls"] = combined_book_walls(
+            spot_book.get("bids") or [], spot_book.get("asks") or [],
+            fut_bids_raw, fut_asks_raw, mid,
+        )
+        out["magnet_clusters"] = cluster_price_levels(
+            [w.get("price") for w in out["fut_top_density_bids"]
+             if isinstance(w, dict)],
+        )
         # Phase A — window-native 4h horizon: the SAME keystone bands
         # (from the point-in-time book) applied to the 4h deduped tape.
         hz_window = (evidence.get("horizons") or {}).get("4h")

@@ -1,25 +1,27 @@
 import unittest
 
-from market_service.calculations.flow import (
+from market_service.calculations.substrates.density import (
+    find_keystone,
+    top_density_windows,
+    zone_ratio_grid,
+)
+from market_service.calculations.substrates.ladders import absorption_ladder
+from market_service.calculations.substrates.large_print import tiered_large_flow
+from market_service.calculations.substrates.migration import (
+    hourly_keystone_migration,
+)
+from market_service.calculations.substrates.tape import (
     microprice_skew_bps,
     price_bucketed_flow,
     spot_turnover_share,
     summarize,
 )
-from market_service.calculations.orderbook import (
-    absorption_ladder,
-    find_keystone,
-    hourly_keystone_migration,
-    top_density_windows,
-    zone_ratio_grid,
-)
-from market_service.calculations.technical import (
-    ema_series,
+from market_service.calculations.substrates.technicals import (
     ema_position,
-    tiered_large_flow,
+    ema_series,
     wick_rejections,
 )
-from market_service.calculations.volume_profile import (
+from market_service.calculations.substrates.volume_profile import (
     build_volume_profile,
     side_split,
     volume_profile_summary,

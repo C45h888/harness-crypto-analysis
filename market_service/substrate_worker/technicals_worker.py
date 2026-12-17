@@ -24,6 +24,7 @@ from market_service.calculations.substrates.technicals import (
     ema_series,
     trend_drift,
     trend_slope,
+    wick_rejections,
 )
 from market_service.runtime.horizons import fold_candles
 from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision, SUBSTRATE_STATE_SCHEMA_VERSION
@@ -264,6 +265,23 @@ class TechnicalsWorker(SubstrateWorkerCore):
             "ema_position": ema_position(closes),
             "kline_count": len(klines),
         }
+        # Awakened substrate function (gold decomposition, phase 1): wick
+        # rejections of the EMA levels on the most recent closed bar.
+        last_bar = klines[-1] if klines and isinstance(klines[-1], (list, tuple)) else None
+        if last_bar is not None and len(last_bar) >= 5:
+            try:
+                high = float(last_bar[2])
+                low = float(last_bar[3])
+                close = float(last_bar[4])
+            except (TypeError, ValueError):
+                high = low = close = None
+            emas = out.get("emas")
+            ema_values = sorted(
+                float(v) for v in emas.values() if isinstance(v, (int, float))
+            ) if isinstance(emas, dict) else []
+            if high is not None and low is not None and close is not None:
+                out["wick_rejections"] = wick_rejections(
+                    high, low, close, ema_values)
         # Phase A — fold-candle horizon outputs: per-horizon EMA/trend
         # over the fold ring (segments as candles). Same substrate
         # functions, kline-shaped input — the math stays horizon-agnostic.

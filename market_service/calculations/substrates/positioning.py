@@ -91,3 +91,56 @@ def oi_inflow_outflow(oi_series: list[float], windows_bars: tuple[int, ...] = (1
                 "change_pct": (change / first * 100) if first else None,
             }
     return out
+
+
+def oi_long_short_decomposition(
+    current: dict | None,
+    prior: dict | None,
+) -> dict | None:
+    """Decompose the open-interest change between two weighted splits.
+
+    ``current``/``prior`` are ``oi_weighted_contracts`` outputs
+    (``oi``/``top_long_contracts``/``top_short_contracts``). The result splits
+    the OI delta into a level effect (delta at the current long share) and a
+    ratio effect (the remainder), and labels which side added or closed.
+
+    Pure and deterministic. Returns ``None`` when either side is missing or
+    carries no usable numbers — never a fabricated decomposition.
+    """
+    if not isinstance(current, dict) or not isinstance(prior, dict):
+        return None
+
+    def _num(value):
+        return float(value) if isinstance(value, (int, float)) else None
+
+    cur_oi, pri_oi = _num(current.get("oi")), _num(prior.get("oi"))
+    cur_long, pri_long = _num(current.get("top_long_contracts")), _num(prior.get("top_long_contracts"))
+    cur_short, pri_short = _num(current.get("top_short_contracts")), _num(prior.get("top_short_contracts"))
+    if None in (cur_oi, pri_oi, cur_long, pri_long, cur_short, pri_short):
+        return None
+
+    d_oi = cur_oi - pri_oi
+    d_long = cur_long - pri_long
+    d_short = cur_short - pri_short
+    share = (cur_long / cur_oi) if cur_oi else None
+    level_effect = d_oi * share if share is not None else None
+    ratio_effect = (d_oi - level_effect) if level_effect is not None else None
+
+    if d_long < 0 and d_short > 0:
+        label = "LONGS CLOSING, SHORTS ADDING"
+    elif d_long < 0 and d_short <= 0:
+        label = "LONGS CLOSING"
+    elif d_long >= 0 and d_short < 0:
+        label = "SHORTS CLOSING"
+    else:
+        label = "BOTH SIDES ADDING"
+
+    return {
+        "d_oi": d_oi,
+        "d_long": d_long,
+        "d_short": d_short,
+        "long_share": share,
+        "level_effect": level_effect,
+        "ratio_effect": ratio_effect,
+        "label": label,
+    }

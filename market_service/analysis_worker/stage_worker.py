@@ -23,7 +23,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from market_service.analysis.stage import infer_stage, stage_window_inputs
+from market_service.analysis.stage import (
+    infer_stage,
+    stage_window_inputs,
+    vol_direction_split,
+)
 from market_service.analysis_worker.core import AnalysisPlaneMixin
 from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision
 from market_service.substrate_worker.core import SubstrateWorkerCore
@@ -36,6 +40,19 @@ def _float(value: Any) -> float | None:
         except (TypeError, ValueError):
             return None
     return None
+
+
+def _vol_split(klines: Any) -> dict[str, float] | None:
+    """Up-bar / down-bar volume split of a kline window (None when unusable)."""
+    rows = [k for k in (klines or [])
+            if isinstance(k, (list, tuple)) and len(k) >= 6]
+    if not rows:
+        return None
+    try:
+        up_vol, down_vol, up_pct = vol_direction_split(rows)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return {"up_vol": up_vol, "down_vol": down_vol, "up_pct": up_pct}
 
 
 def _long_pct(row: Any) -> float | None:
@@ -136,4 +153,9 @@ class StageWorker(AnalysisPlaneMixin, SubstrateWorkerCore):
             "confidence": result["confidence"],
             "reasons": result["reasons"],
             "inputs": result["inputs"],
+            # Awakened analysis function (gold decomposition, phase 1): the
+            # up-bar / down-bar volume split of the same kline window.
+            "vol_direction_split": _vol_split(
+                (evidence.get("futures") or {}).get("klines")
+            ),
         }

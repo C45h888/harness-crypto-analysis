@@ -105,7 +105,9 @@ class TapeComputeTests(unittest.TestCase):
             set(out),
             {"spot_flow", "futures_flow", "spot_bucketed_cvd",
              "futures_bucketed_cvd", "cvd_series_corr", "spot_turnover_share",
-             "fut_microprice_skew_bps"},
+             "fut_microprice_skew_bps",
+             # Awakened substrate views (gold decomposition, phase 1).
+             "futures_price_bucketed_flow", "spot_price_bucketed_flow"},
         )
         self.assertGreater(out["futures_flow"]["trade_count"], 0)
 

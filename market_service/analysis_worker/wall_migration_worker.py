@@ -36,7 +36,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from market_service.analysis.wall_migration import wall_delta  # noqa: F401 (imported semantics)
+from market_service.analysis.wall_migration import (  # noqa: F401 (imported semantics)
+    default_wall_band,
+    densest_clusters,
+    depth_qty,
+    depth_qty_at,
+    keystone_holds_scorecard,
+    level_absorption,
+    wall_delta,
+)
 from market_service.analysis_worker.core import AnalysisPlaneMixin
 from market_service.substrate_worker.contracts import ArtifactBundle, CadenceProfile, TriggerDecision
 from market_service.substrate_worker.core import SubstrateWorkerCore
@@ -188,21 +196,90 @@ class WallMigrationWorker(AnalysisPlaneMixin, SubstrateWorkerCore):
                   .get("oi") or {}).get("output") or {}
         fut_book_flow = (tape_out.get("futures_flow") or {})
 
+        # Depth-book enrichment: the raw window the core builds already
+        # carries the full book, so the Pass-2 gap this worker documented is
+        # closed here rather than deferred.
+        fut_book = (evidence.get("futures") or {}).get("order_book") or {}
+        bids = _pairs(fut_book.get("bids"))
+        asks = _pairs(fut_book.get("asks"))
+        mid = _mid(bids, asks)
+        keystone_price = _keystone_price(density)
+
+        band = default_wall_band(mid) if mid is not None else None
+        floors = sorted({float(level) for level in (result.get("walls") or {})})
+        if keystone_price is not None:
+            floors = sorted({*floors, keystone_price})
+        absorption_levels = floors[:5]
+
+        bid_ask_ratio = None
+        if mid is not None and bids and asks:
+            bid_qty = depth_qty(bids, mid * 0.995, mid)
+            ask_qty = depth_qty(asks, mid, mid * 1.005)
+            if ask_qty > 0:
+                bid_ask_ratio = bid_qty / ask_qty
+
+        factors = {
+            "tbr_last_pct": delta_out.get("tbr_last_pct"),
+            "net_buy_ratio": fut_book_flow.get("buy_share"),
+            "oi_change_pct_1h": (
+                ((oi_out.get("inflow_outflow") or {}).get("1h") or {}).get("change_pct")
+            ),
+            "top_long_pct": _top_long_pct(oi_out),
+            "bid_ask_qty_ratio": bid_ask_ratio,
+        }
+
+        scorecard = None
+        oi_chg_5m = ((oi_out.get("inflow_outflow") or {}).get("5m") or {}).get("change_pct")
+        scorecard_inputs = (
+            factors["bid_ask_qty_ratio"], factors["tbr_last_pct"], oi_chg_5m,
+            factors["top_long_pct"], factors["net_buy_ratio"],
+        )
+        typed: list[float] = []
+        for value in scorecard_inputs:
+            if isinstance(value, (int, float)):
+                typed.append(float(value))
+        if len(typed) == len(scorecard_inputs):
+            scorecard = keystone_holds_scorecard(*typed)
+
         return {
             **result,
-            # Keystone-holds factor inputs (scorecard itself needs the
-            # depth-book bid/ask ratio — Pass 2 enrichment; null here, never
-            # fabricated).
-            "scorecard_factors": {
-                "tbr_last_pct": delta_out.get("tbr_last_pct"),
-                "net_buy_ratio": fut_book_flow.get("buy_share"),
-                "oi_change_pct_1h": (
-                    ((oi_out.get("inflow_outflow") or {}).get("1h") or {}).get("change_pct")
-                ),
-                "top_long_pct": _top_long_pct(oi_out),
-                "bid_ask_qty_ratio": None,  # needs depth book — Pass 2
-            },
+            "scorecard_factors": factors,
+            "keystone_holds_scorecard": scorecard,
+            "densest_clusters": densest_clusters(bids, floors) if bids and floors else [],
+            "level_absorption": (
+                level_absorption(bids, absorption_levels)
+                if bids and absorption_levels else []
+            ),
+            "depth_at_keystone": (
+                depth_qty_at(bids, keystone_price) if keystone_price is not None else None
+            ),
+            "wall_band": band,
         }
+
+
+def _pairs(levels: Any) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for row in levels or ():
+        try:
+            out.append((float(row[0]), float(row[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out
+
+
+def _mid(bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> float | None:
+    if bids and asks:
+        return (bids[0][0] + asks[0][0]) / 2.0
+    return None
+
+
+def _keystone_price(density: dict[str, Any] | None) -> float | None:
+    keystone = (density or {}).get("keystone") or {}
+    value = keystone.get("keystone") if isinstance(keystone, dict) else None
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _top_long_pct(oi_out: dict[str, Any]) -> float | None:
