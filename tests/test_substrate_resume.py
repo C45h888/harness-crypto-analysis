@@ -60,7 +60,8 @@ class Kill9ResumeTests(unittest.TestCase):
             symbol = "SOLUSDT"
             now_ms = int(time.time() * 1000)
             for i in range(3):
-                await store.publish_raw_evidence(symbol, _payload(now_ms + i))
+                await store.publish("raw.latest", _payload(now_ms + i),
+                                    ids={"symbol": symbol})
             first = DensityWorker(store, symbol=symbol, cooldown_s=0,
                                   staleness_s=3600)
             await first.start()
@@ -71,7 +72,7 @@ class Kill9ResumeTests(unittest.TestCase):
                 await task
             except asyncio.CancelledError:
                 pass
-            before = await store.read_substrate_latest("density", symbol)
+            before = await store.read_latest("substrate.density", ids={"symbol": symbol})
             self.assertIsNotNone(before, "first run should have fired cold-start")
 
             second = DensityWorker(store, symbol=symbol, cooldown_s=0,
@@ -84,7 +85,7 @@ class Kill9ResumeTests(unittest.TestCase):
                 await task2
             except asyncio.CancelledError:
                 pass
-            after = await store.read_substrate_latest("density", symbol)
+            after = await store.read_latest("substrate.density", ids={"symbol": symbol})
             self.assertIsNotNone(after)
             self.assertEqual(
                 (after["output"]["fut_keystone"] or {}).get("keystone"),
