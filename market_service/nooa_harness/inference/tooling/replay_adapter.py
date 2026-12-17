@@ -43,7 +43,6 @@ _PRIOR_OUTPUT_LIMIT = 8
 # Limit derived work across *all* markets in this cycle. A full-size replay
 # consumes the whole event budget; a few smaller windows can coexist.
 _FORWARD_WINDOW_LIMIT = 4
-_CALIBRATION_LIMIT = 16
 
 REPLAY_NAMESPACES = frozenset({"micro.events", "micro.status.events", "micro.status"})
 
@@ -629,5 +628,3 @@ async def _forward_replay_inputs(
     return windowed.copy(), vectors, mids.copy(), pairs, log.copy()
 
 
-# Public alias — new code should import ``forward_replay_inputs``.
-forward_replay_inputs = _forward_replay_inputs

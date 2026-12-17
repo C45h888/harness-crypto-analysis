@@ -1187,24 +1187,6 @@ def _wall_zone_intensity(fut, keystone_for_mega: Any, price: float) -> list[dict
     return _strict(zone_buy_sell, fut.get("trades_normalized") or [],
                    kf - 0.40, kf + 0.70, 0.05, name="zone_buy_sell")
 
-
-def _taker_buy_share(taker_bs: list[dict[str, Any]] | None) -> float:
-    """Latest taker buy share (0..1) from the Binance taker_buy_sell series.
-
-    Uses buyVol/(buyVol+sellVol) of the most recent bar; 0.5 neutral fallback
-    when the series is missing/empty (mirrors summarize's buy_share default).
-    """
-    if not taker_bs:
-        return 0.5
-    last = taker_bs[-1] if isinstance(taker_bs[-1], dict) else None
-    if not last:
-        return 0.5
-    bv = float(last.get("buyVol") or last.get("buy_vol") or 0)
-    sv = float(last.get("sellVol") or last.get("sell_vol") or 0)
-    s = bv + sv
-    return bv / s if s > 0 else 0.5
-
-
 def _taker_buy_series(taker_bs: list[dict[str, Any]] | None) -> list[float]:
     """Per-bar taker-buy share (0..1) from a taker_buy_sell series.
 
@@ -1250,15 +1232,6 @@ def _taker_buy_trend(taker_bs: list[dict[str, Any]] | None, n: int = 3) -> dict[
         "n": n,
         "n_used": len(window),
     }
-
-
-def _oi_pct_change(oi_hist: list[dict[str, Any]] | None) -> float:
-    """OI % change between the last two bars; 0.0 on insufficient data."""
-    series = _oi_series(oi_hist)
-    if len(series) >= 2 and series[-2]:
-        return (series[-1] - series[-2]) / series[-2] * 100
-    return 0.0
-
 
 def _oi_change_trend(oi_hist: list[dict[str, Any]] | None, n: int = 3) -> dict[str, Any]:
     """Multi-bar OI pct change trend.
@@ -1327,26 +1300,6 @@ def _top_long_drift(top_ls: list[dict[str, Any]] | None, n: int = 3) -> dict[str
 def _global_long_drift(glb_ls: list[dict[str, Any]] | None, n: int = 3) -> dict[str, Any]:
     """Drift of global-trader long-account proportion over the last ``n`` bars."""
     return _ls_drift(glb_ls, n=n)
-
-
-def _net_buy_share(trades: list[dict[str, Any]] | None) -> float:
-    """Taker-buy share (0..1) over the recent trade window; 0.5 default."""
-    trades = trades or []
-    total = 0.0
-    buys = 0.0
-    for t in trades:
-        if not isinstance(t, dict):
-            continue
-        try:
-            qty = float(t.get("qty") or 0)
-        except (TypeError, ValueError):
-            continue
-        total += qty
-        is_maker = t.get("is_buyer_maker")
-        if is_maker is not None and not is_maker or is_maker is None and str(t.get("side", "")).lower() == "buy":
-            buys += qty
-    return buys / total if total > 0 else 0.5
-
 
 def _net_buy_trend(trades: list[dict[str, Any]] | None, n: int = 3,
                    bucket_s: int = 60_000) -> dict[str, Any]:

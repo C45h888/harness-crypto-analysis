@@ -25,28 +25,6 @@ from market_service.microstructure.horizon_bridge import (
     supported_horizons,
 )
 
-
-def _fit_for_horizon(
-    pairs: Any, symbol: str, venue: str, horizon_ms: int,
-) -> tuple[Any, Any, str]:
-    """Fit at the evaluable horizon and project to the requested one.
-    ``native`` horizons fit directly. ``long`` horizons (15m/1h/4h) fit at
-    the bridge source (longest native horizon) and are projected through
-    ``horizon_bridge`` — so fit → distribution → P(T)/P(S) → hypothesis
-    test all answer the horizon the task actually asked about. Anything
-    else raises ``UnsupportedHorizonError`` carrying the supported set.
-    """
-    import market_service.microstructure as fm
-
-    regime = require_supported(horizon_ms)
-    source_ms = int(horizon_ms) if regime == "native" else max(NATIVE_HORIZONS_MS)
-    fit_native, used = fm.fit_forward_ols(
-        pairs, symbol=symbol, venue=venue, horizon_ms=source_ms)
-    fit = (fit_native if regime == "native"
-           else bridge_forward_fit(fit_native, int(horizon_ms)))
-    return fit, fit_native, regime
-
-
 def _fit_for_horizon_cached(
     replay: Any, pairs: Any, symbol: str, venue: str, horizon_ms: int,
 ) -> tuple[Any, Any, str]:

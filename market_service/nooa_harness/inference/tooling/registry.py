@@ -145,17 +145,6 @@ TOOL_HOME_OPTIONS_OVERRIDES: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
-TOOL_LOOP_DEFAULT = TOOL_HOME_DEFAULT[0]
-
-
-TOOL_LOOP_OVERRIDES: dict[str, str] = {
-    tool: home[0] for tool, home in TOOL_HOME_OVERRIDES.items()
-}
-TOOL_LOOP_OVERRIDES.update({
-    "micro.fit_beta": "evidence",
-})
-
-
 def tool_homes(tool: str, *, plan_bound: bool = False) -> tuple[tuple[str, str], ...]:
     """Return declared homes for a known tool and one invocation authority."""
     if tool not in TOOL_NAMES:
@@ -173,14 +162,6 @@ def tool_home(tool: str) -> tuple[str, str]:
     if not homes:
         raise KeyError(tool)
     return TOOL_HOME_OVERRIDES.get(tool, homes[-1])
-
-
-def tool_loop(tool: str) -> str:
-    """The parent loop a tool call executes inside (compatibility view)."""
-    return tool_home(tool)[0]
-
-
-_PHASE_ORDER = ("P1", "P2", "P3", "P4", "P5")
 
 
 _REQUIRED_PHASES = ("P1", "P2", "P3", "P5")

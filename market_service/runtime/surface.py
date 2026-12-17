@@ -161,11 +161,6 @@ def _closure_rule(ns: Namespace) -> tuple[bool, str]:
             )
     return True, ""
 
-
-def _is_unclassified(ns: Namespace) -> bool:
-    return False  # the rule is total: closed by prefix/exact, readable otherwise
-
-
 def readable_redis_namespaces() -> list[ReadableNamespace]:
     """Every readable Redis namespace, in id order."""
     out: list[ReadableNamespace] = []

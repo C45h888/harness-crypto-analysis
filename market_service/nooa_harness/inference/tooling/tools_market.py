@@ -153,32 +153,6 @@ def dispatch_replay(
     except CapabilityDenied as exc:
         return [], [], 0, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
 
-
-def dispatch_assemble_evidence(
-    intervals: list[Any], *, symbol: str, venue: str, tick_size: Any,
-    interval_seconds: int, evidence_id: str, generated_at_ms: int,
-    events: list[Any] | None = None, coverage: dict[str, Any] | None = None,
-) -> tuple[Any, dict[str, Any]]:
-    """Capability: fitting.assemble_evidence — pure, synchronous.
-
-    Returns (evidence_or_None, log_entry). A CapabilityDenied scope refusal
-    yields (None, denied-entry) without touching the fitter.
-    """
-    cap = CAPABILITIES["fitting.assemble_evidence"]
-    scope = {"symbol": symbol.upper(), "venue": venue,
-             "interval_seconds": interval_seconds}
-    try:
-        cap.validate_scope(symbol, venue)
-        evidence = fitting.assemble_evidence(
-            intervals, symbol=symbol, venue=venue, tick_size=tick_size,
-            interval_seconds=interval_seconds, evidence_id=evidence_id,
-            generated_at_ms=generated_at_ms, events=events, coverage=coverage,
-        )
-        return evidence, capability_log_entry(cap.name, scope, "ok")
-    except CapabilityDenied as exc:
-        return None, capability_log_entry(cap.name, scope, "denied", detail=str(exc))
-
-
 # ---------------------------------------------------------------------------
 # memory.* — the AGENT's OWN segmented episodic memory (B1 surface for the B2
 # ``AgentMemorySurface``). The agent writes and reads its own observations in flight;

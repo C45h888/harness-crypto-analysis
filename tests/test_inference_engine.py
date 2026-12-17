@@ -22,7 +22,6 @@ from market_service.microstructure.ofi import DEPTH_ESTIMATOR
 from market_service.nooa_harness.inference import (
     CAPABILITIES,
     CapabilityDenied,
-    dispatch_assemble_evidence,
     dispatch_replay,
 )
 from market_service.runtime.contracts import (
@@ -158,23 +157,6 @@ class CapabilityRegistryTests(unittest.TestCase):
             payloads, symbol="XRPUSDT", venue="binance-options", interval_ms=10_000,
         )
         self.assertEqual(denied["result"], "denied")
-
-    def test_assemble_evidence_dispatch_ok_and_denied_paths(self):
-        intervals = [_synthetic_interval(k) for k in range(40)]
-        evidence, log = dispatch_assemble_evidence(
-            intervals, symbol="BTCUSDT", venue="spot", tick_size=Decimal("0.01"),
-            interval_seconds=10, evidence_id="ev-test", generated_at_ms=400_000,
-        )
-        self.assertIsNotNone(evidence)
-        self.assertEqual(log["result"], "ok")
-        self.assertEqual(evidence.symbol, "BTCUSDT")
-
-        _none, denied = dispatch_assemble_evidence(
-            intervals, symbol="XRPUSDT", venue="binance-options", tick_size=Decimal("0.01"),
-            interval_seconds=10, evidence_id="ev-x", generated_at_ms=400_000,
-        )
-        self.assertEqual(denied["result"], "denied")
-
 
 if __name__ == "__main__":
     unittest.main()

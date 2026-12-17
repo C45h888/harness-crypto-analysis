@@ -8,7 +8,6 @@ from market_service.runtime.scope import CANONICAL_VENUE
 from ..capability import CAPABILITIES, CapabilityDenied, capability_log_entry
 from .history_adapter import _tool_fit_beta
 from .registry import TOOL_NAMES, _normalize_tool_name
-from .replay_adapter import _forward_replay_inputs  # noqa: F401 (shared core)
 from .tick_guard import _resolved_tick_for_dispatch
 from .tools_evidence import (
     dispatch_calc_decay_report,
@@ -34,7 +33,6 @@ from .tools_legacy import (
     dispatch_calc_scenario_evaluate,
 )
 from .tools_market import (
-    dispatch_assemble_evidence,
     dispatch_memory_remember,
     dispatch_memory_recall,
     dispatch_memory_forget,

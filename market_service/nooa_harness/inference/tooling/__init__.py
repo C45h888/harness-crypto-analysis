@@ -29,23 +29,18 @@ from .registry import (
     TOOL_HOME_DEFAULT,
     TOOL_HOME_OPTIONS_OVERRIDES,
     TOOL_HOME_OVERRIDES,
-    TOOL_LOOP_DEFAULT,
-    TOOL_LOOP_OVERRIDES,
     TOOL_NAMES,
     TOOL_PHASE,
-    _PHASE_ORDER,
     _REQUIRED_PHASES,
     _bounded,
     _norm_tool_key,
     _normalize_tool_name,
     tool_home,
     tool_homes,
-    tool_loop,
 )
 from .replay_adapter import (
     _forward_replay_inputs, _read_tape_payloads, _read_windowed_events,
     _spans_from_discontinuities, _spans_from_status_transitions,
-    degraded_spans_in_window, forward_replay_inputs,
 )
 from .tick_guard import _frozen_tick, _legacy_tick, _resolved_tick_for_dispatch
 from .tools_evidence import (
@@ -73,7 +68,6 @@ from .tools_legacy import (
     dispatch_calc_scenario_evaluate,
 )
 from .tools_market import (
-    dispatch_assemble_evidence,
     dispatch_memory_remember,
     dispatch_memory_recall,
     dispatch_memory_forget,
@@ -86,11 +80,8 @@ __all__ = [
     "TOOL_HOME_DEFAULT",
     "TOOL_HOME_OPTIONS_OVERRIDES",
     "TOOL_HOME_OVERRIDES",
-    "TOOL_LOOP_DEFAULT",
-    "TOOL_LOOP_OVERRIDES",
     "TOOL_NAMES",
     "TOOL_PHASE",
-    "_PHASE_ORDER",
     "_REQUIRED_PHASES",
     "_bounded",
     "_forward_core",
@@ -109,7 +100,6 @@ __all__ = [
     "_depth_fit_from_dict",
     "_price_fit_from_dict",
     "_tool_fit_beta",
-    "dispatch_assemble_evidence",
     "dispatch_calc_ad_average",
     "dispatch_calc_decay_report",
     "dispatch_calc_derived_diagnostic",
@@ -134,8 +124,6 @@ __all__ = [
     "dispatch_memory_stats",
     "dispatch_replay",
     "execute_tool",
-    "forward_replay_inputs",
     "tool_home",
     "tool_homes",
-    "tool_loop",
 ]

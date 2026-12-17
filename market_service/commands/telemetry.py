@@ -20,8 +20,6 @@ Every command is plane/owner/subject scoped: there is no unbounded scan.
 
 from __future__ import annotations
 
-import asyncio
-import json
 from typing import Any
 
 from market_service.config import Settings
@@ -150,34 +148,3 @@ async def telemetry_read(
             "projection": projection,
             "available": projection is not None or bool(events),
         }
-
-
-def _print(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
-
-
-def status_main() -> int:
-    payload = asyncio.run(telemetry_status())
-    _print(payload)
-    return 0 if payload.get("available") else 1
-
-
-def read_main(
-    *,
-    plane: str,
-    owner: str,
-    subject_id: str,
-    subject_type: str = "symbol",
-    limit: int = 50,
-    rebuild: bool = False,
-) -> int:
-    payload = asyncio.run(telemetry_read(
-        plane=plane, owner=owner, subject_type=subject_type,
-        subject_id=subject_id, limit=limit, rebuild=rebuild,
-    ))
-    _print(payload)
-    return 0 if payload.get("available") else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(status_main())
