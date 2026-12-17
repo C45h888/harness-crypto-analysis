@@ -1,16 +1,12 @@
 # Market Flow — Phase 1 Architecture
 
-The governing design contract for all future runtime and agent work is
-[`docs/CANONICAL_RUNTIME_DOCTRINE.md`](docs/CANONICAL_RUNTIME_DOCTRINE.md).
-The implementation contract for the next containerization task is
-[`docs/CONTAINERIZATION_CONTRACT.md`](docs/CONTAINERIZATION_CONTRACT.md).
-The Docker acceptance procedure is defined in
-[`docs/DOCKER_RUNTIME_VERIFICATION_DOCTRINE.md`](docs/DOCKER_RUNTIME_VERIFICATION_DOCTRINE.md).
-The NOOA integration boundary is defined in
-[`docs/NOOA_HARNESS_ARCHITECTURE.md`](docs/NOOA_HARNESS_ARCHITECTURE.md), with
-the isolated package boundary in `market_service/nooa_harness/`.
-This document describes the current Phase 1 implementation beneath that
-doctrine.
+Status: CONFORMITY SPLIT — see `docs/RUNTIME_CONFORMITY.md` (CURRENT).
+Governing: `docs/CANONICAL_RUNTIME_DOCTRINE.md` + `docs/NOOA_RUNTIME_AUDIT.md`
+(InferenceEngine + canonical_output + answer). `docs/NOOA_HARNESS_ARCHITECTURE.md`
+is SUPERSEDED. §§Runtime topology / Calculation-model groups / Specialized group
+envelopes below that present `pipeline.run_cycle`, `GROUP_MAP`, `GroupEnvelope`,
+suite four-specialists+controller as live are HISTORICAL; the Invocation-plane
+passage (`inference_runner.run_inference_once`) is CURRENT.
 
 ## Goal
 

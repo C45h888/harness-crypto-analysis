@@ -1,6 +1,9 @@
 # Runtime Data Authority — Poller vs Run-cycle vs Canonical Ledger
 
-Status: active contract for the data-fetch and computation split.
+Status: PARTIALLY SUPERSEDED — see `docs/RUNTIME_CONFORMITY.md`. Topology/poller
+split is CURRENT; §§Output surface / Topology passages that present
+`MarketRunEnvelope` as the canonical ledger and `harness --analyze` as the live
+pipeline are HISTORICAL (current: `InferenceEngine` + `canonical_output` + answer).
 
 ## Purpose
 
