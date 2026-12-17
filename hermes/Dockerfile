@@ -17,6 +17,7 @@ LABEL crypto-ai-anal.component="hermes-runtime-shell" \
 # /opt/data (the profile volume) are upstream's.
 COPY profile/ /opt/market/profile/
 COPY plugins/ /opt/market/plugins/
+COPY tooling/ /opt/market/tooling/
 COPY render.py /opt/market/render.py
 COPY entrypoint.sh /opt/market/entrypoint.sh
 RUN chmod 0755 /opt/market/entrypoint.sh /opt/market/render.py

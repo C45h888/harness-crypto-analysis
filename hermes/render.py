@@ -17,6 +17,7 @@ What it renders:
                                                            stops there without
                                                            a .git)
   skills/**         -> $HERMES_HOME/skills/**              (doctrine skill)
+  tooling/**        -> $HERMES_HOME/tooling/**              (read-only probe client/helper)
 
 Placeholders use ``${NAME}`` (required — rendering fails loudly if unset) and
 ``${NAME:-default}`` (optional). ``os.path.expandvars`` is deliberately not
@@ -85,6 +86,8 @@ def _copy_tree(src: Path, dst: Path) -> None:
     for item in sorted(src.rglob("*")):
         if item.is_dir():
             continue
+        if "__pycache__" in item.parts or item.suffix in {".pyc", ".pyo"}:
+            continue
         target = dst / item.relative_to(src)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
@@ -128,6 +131,24 @@ def main() -> int:
     skills = profile / "skills"
     if skills.is_dir():
         _copy_tree(skills, home / "skills")
+
+    tooling = profile.parent / "tooling"
+    if tooling.is_dir():
+        # HERMES_HOME persists across image rebuilds. Copying cannot remove
+        # retired modules, including legacy sibling .pyc files importable
+        # without a source file. Remove only these known retired modules;
+        # never sweep the workspace or the operator's historical state.
+        installed = home / "tooling"
+        for module in ("gold_format", "market_state", "state_store", "state_cleanup"):
+            for suffix in (".py", ".pyc", ".pyo"):
+                (installed / f"{module}{suffix}").unlink(missing_ok=True)
+            cache = installed / "__pycache__"
+            if cache.is_dir():
+                for compiled in cache.glob(f"{module}.*.py[co]"):
+                    compiled.unlink()
+        _copy_tree(tooling, installed)
+    else:
+        print(f"render: WARNING no tooling tree at {tooling}", flush=True)
 
     plugins = _plugins()
     if plugins.is_dir():

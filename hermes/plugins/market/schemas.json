@@ -1,22 +1,37 @@
 {
-  "surface_version": 2,
+  "surface_version": 9,
   "tools": [
     {
-      "name": "ns.read",
-      "exposed": "ns_read",
-      "description": "Read one namespace of the runtime. Redis namespaces are live projections (each with age_ms); the Postgres series (runs, substrate, evidence, tape) are durable history. `null` means the value was not provided \u2014 never zero, never unknown. A closed namespace is refused with the reason; report the refusal instead of retrying. `count` bounds a stream. `data.projection.omitted` lists any nested path the view left out \u2014 an absent field with that list is a cut-off, not a fact. Read the declaration with `namespace=\"__surface__\"` (no symbol needed).",
+      "name": "market.read",
+      "exposed": "market_read",
+      "description": "Read the SOLUSDT runtime market data through one isolated namespace. Pass `namespace` with `mode=\"view\"` (bounded scalar view), `mode=\"manifest\"` (canonical child paths; `length_known` is false when a paged total is unknown), or `mode=\"full\"` (raw namespace root). The reader supports `path`, `offset`, `count`, `substrate` (for namespace=substrate), `symbol` and `venue`. `null` means not provided \u2014 never zero. `data.projection.complete` is false when fields were omitted, arrays withheld, or long strings truncated (`omitted`, `withheld_arrays`, `truncated_values`); `data.slice` carries `has_more`, `next_offset`, `capped`. Closed namespaces are refused with the reason \u2014 report the refusal, do not retry. For ad-hoc deep work use the separate code execution tool and its tooling helper.",
       "parameters": {
         "type": "object",
         "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "view",
+              "manifest",
+              "full"
+            ],
+            "description": "view (default): bounded scalar view of one namespace. manifest: canonical child paths. full: raw namespace root. `namespace` is required in every mode."
+          },
           "namespace": {
             "type": "string",
             "enum": [
+              "analysis.auction",
+              "analysis.auction.events",
               "analysis.demand",
               "analysis.demand.events",
+              "analysis.floor_ledger",
+              "analysis.floor_ledger.events",
               "analysis.liquidation",
               "analysis.liquidation.events",
               "analysis.oi_analysis",
               "analysis.oi_analysis.events",
+              "analysis.path_absorption",
+              "analysis.path_absorption.events",
               "analysis.regime",
               "analysis.regime.events",
               "analysis.stage",
@@ -36,6 +51,8 @@
               "raw.latest",
               "raw.stream",
               "substrate",
+              "substrate.absorption",
+              "substrate.absorption.events",
               "substrate.anchors",
               "substrate.anchors.events",
               "substrate.delta",
@@ -48,6 +65,8 @@
               "substrate.large_print.events",
               "substrate.migration",
               "substrate.migration.events",
+              "substrate.ofi_windows",
+              "substrate.ofi_windows.events",
               "substrate.oi",
               "substrate.oi.events",
               "substrate.signals",
@@ -60,14 +79,13 @@
               "substrate.tiers.events",
               "substrate.volume_profile",
               "substrate.volume_profile.events",
-              "tape",
-              "__surface__"
+              "tape"
             ],
-            "description": "A Redis namespace id or a Postgres series. __surface__ returns the readable/closed declaration."
+            "description": "Read target: a readable Redis namespace id or a Postgres series. Required."
           },
           "symbol": {
             "type": "string",
-            "description": "Instrument, e.g. SOLUSDT (not needed for __surface__)."
+            "description": "Instrument, e.g. SOLUSDT (default)."
           },
           "venue": {
             "type": "string",
@@ -81,19 +99,21 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 50,
-            "description": "Entries for a stream namespace / rows for a series (default 5)."
+            "description": "Page size: entries for a stream, rows for a series, items in a list at `path`, or manifest children (default 5; 20 for path/manifest). Stream views are additionally capped at 30 entries per page; extra indices are named in projection.omitted and remain addressable by path within the readable window."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Skip this many entries/rows/children/items. Applies to streams/series/manifest when path is omitted, or to a list addressed by path; data.slice carries has_more/next_offset/capped. Pages stop at the offset ceiling (200)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Canonical path into the payload (copy paths from mode=manifest), e.g. output.large_prints, futures.order_book.bids, or rows[0].payload. Keys with dots use bracket form [\"53.9\"]."
           },
           "substrate": {
             "type": "string",
             "description": "Worker name, required when namespace=substrate."
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "view",
-              "full"
-            ],
-            "description": "view (default) projects a payload to bounded, citable scalars; full returns it whole and may truncate. Use full only for a specific deep read."
           }
         },
         "required": [

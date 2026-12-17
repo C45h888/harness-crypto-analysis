@@ -108,8 +108,10 @@ class ShippedProfileTests(unittest.TestCase):
 
     def test_runtime_map_and_doctrine_are_installed(self):
         runtime_map = (self.home / "workspace" / "HERMES.md").read_text()
-        self.assertIn("only through the `ns.read` tool", runtime_map)
-        self.assertIn("no terminal and no file tools", runtime_map)
+        self.assertIn("`market.read`", runtime_map)
+        self.assertIn("helper.py", runtime_map)
+        self.assertIn("no terminal and no file tool", runtime_map)
+        self.assertNotIn("__surface__", runtime_map)
 
         doctrine = self.home / "skills" / "market-doctrine" / "SKILL.md"
         self.assertTrue(doctrine.is_file())
@@ -121,11 +123,136 @@ class ShippedProfileTests(unittest.TestCase):
         config = yaml.safe_load((self.home / "config.yaml").read_text())
         self.assertEqual(config["skills"]["auto_load"], ["market-doctrine"])
 
+    def test_runtime_map_reflects_the_current_surface(self):
+        runtime_map = (self.home / "workspace" / "HERMES.md").read_text()
+        self.assertIn("`substrate`, `evidence`, `tape`", runtime_map)
+        self.assertIn("not your input", runtime_map)
+        self.assertIn("data.projection", runtime_map)
+        self.assertIn("`__envelope__`", runtime_map)
+        self.assertIn('mode="view"` (default)', runtime_map)
+        self.assertIn("`namespace` is required", runtime_map)
+        self.assertIn("no surface namespace", runtime_map.lower())
+        self.assertNotIn('mode="report"', runtime_map)
+
+    def test_soul_carries_the_evidence_and_bounded_view_discipline(self):
+        soul = (self.home / "SOUL.md").read_text()
+        self.assertIn("OOAgent's inference cycle", soul)
+        self.assertIn("not your input", soul)
+        self.assertIn("interpret the market evidence yourself", soul)
+        self.assertIn("data.projection", soul)
+        self.assertIn("`__envelope__`", soul)
+        self.assertIn("`namespace` is required", soul)
+        self.assertIn("execute_code", soul)
+        self.assertNotIn("__surface__", soul)
+
+    def test_doctrine_explains_bounded_views_and_closed_inference(self):
+        text = (
+            self.home / "skills" / "market-doctrine" / "SKILL.md"
+        ).read_text()
+        self.assertIn("data.projection", text)
+        self.assertIn("omitted_count", text)
+        self.assertIn("withheld_arrays", text)
+        self.assertIn("`__envelope__`", text)
+        self.assertIn("`inference.*`", text)
+        self.assertIn("mode=\"manifest\"", text)
+        self.assertIn("data.slice", text)
+        self.assertIn('mode="full"', text)
+        runtime_map = (self.home / "workspace" / "HERMES.md").read_text()
+        self.assertIn("mode=\"manifest\"", runtime_map)
+        self.assertIn("withheld_arrays", runtime_map)
+        self.assertIn("canonical path", runtime_map)
+        self.assertIn("market.read", text)
+        self.assertIn("helper.raw_read", text)
+        self.assertIn("helper.isolated_read", text)
+        soul = (self.home / "SOUL.md").read_text()
+        self.assertIn("withheld_arrays", soul)
+        self.assertIn("data.slice.has_more", soul)
+
+    def test_soul_carries_operator_output_and_position_discipline(self):
+        soul = " ".join((self.home / "SOUL.md").read_text().split())
+        self.assertIn("no execution means no position", soul)
+        self.assertIn("DATA NOTES", soul)
+        self.assertIn("data only", soul)
+
+    def test_runtime_map_lists_the_namespace_map_and_limits(self):
+        runtime_map = (self.home / "workspace" / "HERMES.md").read_text()
+        for needle in ("substrate.tape", "analysis.regime", "micro.ofi",
+                       "derivatives.stream", "substrate=<worker>",
+                       "data.projection", "mode=\"manifest\"",
+                       "helper.py", 'mode="full"'):
+            self.assertIn(needle, runtime_map)
+
+    def test_doctrine_compiles_regulation_analysis_and_chat_contract(self):
+        text = (
+            self.home / "skills" / "market-doctrine" / "SKILL.md"
+        ).read_text()
+        flat = " ".join(text.split())
+        for needle in (
+            "DATA NOTES is mandatory",
+            "OI down does not mean longs closing",
+            "fixed-count tail",
+            "depth spike is a pull",
+            "CONSUMED", "PULLED", "HELD", "RE-STACKED",
+            "CASCADE-CHECK",
+            "💭 Reasoning:",
+            "`====`",
+            "built from the projections you pulled",
+            "meta-signature",
+            "market.read",
+            "execute_code",
+            "helper.py",
+            "Data-only",
+            "No entry, no target, no stop",
+            "no execution means no position",
+        ):
+            self.assertIn(needle.lower() if needle.startswith("no execution") else needle,
+                          flat.lower() if needle.startswith("no execution") else flat)
+        self.assertLess(len(text), 100_000)
+        for forbidden in ("mcp__redis__", "docker exec", "sol_floor_history",
+                          "hermes send", "cronjob_manage", "redis_get"):
+            self.assertNotIn(forbidden, text)
+        for dead in ("__surface__", "ns.read"):
+            self.assertNotIn(dead, text)
+
     def test_no_secrets_in_the_rendered_profile(self):
         for path in self.home.rglob("*"):
             if path.is_file():
                 text = path.read_text(errors="ignore")
                 self.assertNotIn("sk-", text, f"possible secret in {path}")
+
+    def test_rendered_instructions_do_not_reference_removed_gold_formatter(self):
+        for path in (self.home / "SOUL.md",
+                     self.home / "workspace" / "HERMES.md",
+                     self.home / "skills" / "market-doctrine" / "SKILL.md"):
+            text = path.read_text()
+            with self.subTest(path=path.name):
+                for obsolete in ("<<FILL", "gold skeleton", "gold-format",
+                                 "gold_skeleton_v1", 'mode="report"',
+                                 "data.report", "helper.market_state",
+                                 "helper.build_report", "gold_format.py",
+                                 "market_state.py", "state_store.py",
+                                 "state_cleanup.py"):
+                    self.assertNotIn(obsolete, text, str(path))
+
+    def test_only_stateless_read_tooling_is_installed(self):
+        config = yaml.safe_load((self.home / "config.yaml").read_text())
+        self.assertEqual(
+            config["terminal"]["env_passthrough"], ["MARKET_PROBE_URL"])
+        tooling = self.home / "tooling"
+        self.assertEqual(
+            {path.relative_to(tooling).as_posix() for path in tooling.rglob("*")
+             if path.is_file()},
+            {"__init__.py", "helper.py", "market_read.py", "probe_client.py"})
+        self.assertFalse((self.home / "workspace" / "state").exists())
+        script = (_REPO / "hermes" / "entrypoint.sh").read_text()
+        self.assertNotIn("state_cleanup", script)
+        self.assertNotIn("--daemon", script)
+        dockerfile = (_REPO / "hermes" / "Dockerfile").read_text()
+        self.assertIn("COPY tooling/ /opt/market/tooling/", dockerfile)
+
+    def test_rerender_does_not_create_workspace_state(self):
+        _render_into(Path(self._tmp))
+        self.assertFalse((self.home / "workspace" / "state").exists())
 
 
 class PlaceholderTests(unittest.TestCase):
@@ -226,11 +353,48 @@ class EntrypointContractTests(unittest.TestCase):
         self.assertEqual(service["networks"], ["toolplane", "egress"])
         env = service.get("environment", {})
         for forbidden in ("DATABASE_URL", "REDIS_URL", "READER_DATABASE_URL",
-                          "POSTGRES_PASSWORD"):
+                          "PROBE_REDIS_URL", "POSTGRES_PASSWORD"):
             self.assertNotIn(forbidden, env)
-        self.assertEqual(env["MARKET_PROBE_URL"], "http://market-probe:${PROBE_PORT:-8050}")
+        # The service name resolves on toolplane; only the read site binds there.
+        self.assertEqual(env["MARKET_PROBE_URL"], "http://calculation:${PROBE_PORT:-8050}")
         # The gateway is the interaction surface.
         self.assertEqual(service.get("command"), ["gateway", "run"])
+
+    def test_the_probe_door_lives_in_the_calculation_container(self):
+        compose = yaml.safe_load((_REPO / "docker-compose.yml").read_text())
+        # No standalone probe service anymore.
+        self.assertNotIn("market-probe", compose["services"])
+        self.assertNotIn("db-reader-init", compose["services"])
+        self.assertNotIn("microstructure-capture", compose["services"])
+        self.assertNotIn("interpret-read", compose["networks"])
+        calc = compose["services"]["calculation"]
+        # The door rides toolplane so hermes can reach it; the data itself
+        # stays on the default network hermes never joins.
+        self.assertEqual(set(calc["networks"]), {"default", "toolplane"})
+        self.assertEqual(calc["networks"]["default"]["aliases"], ["calculation-control"])
+        self.assertEqual(calc["networks"]["toolplane"]["aliases"], ["calculation-probe"])
+        env = calc["environment"]
+        self.assertEqual(env["CALC_CONTROL_BIND_HOST"], "calculation-control")
+        self.assertEqual(env["PROBE_BIND_HOST"], "calculation-probe")
+        # The door binds the READER-only credentials, under names that
+        # cannot collide with the worker plane's RW credentials.
+        self.assertIn("interpret:", env["PROBE_REDIS_URL"])
+        self.assertIn("interpret_ro:", env["READER_DATABASE_URL"])
+        # The healthcheck uses the scoped probe alias, not container loopback.
+        self.assertEqual(calc["healthcheck"]["test"][0], "CMD-SHELL")
+        self.assertIn("calc_healthcheck", calc["healthcheck"]["test"][1])
+        self.assertIn("PROBE_BIND_HOST", calc["healthcheck"]["test"][1])
+        self.assertIn("/health", calc["healthcheck"]["test"][1])
+
+    def test_the_ingest_plane_is_one_container(self):
+        compose = yaml.safe_load((_REPO / "docker-compose.yml").read_text())
+        poller = compose["services"]["poller"]
+        self.assertEqual(poller["command"], ["python", "-m", "market_service.ingest"])
+        # The capture's env moved with it.
+        self.assertIn("MICROSTRUCTURE_VENUE", poller["environment"])
+        # The one-shot converge includes the reader role.
+        db_init = compose["services"]["db-init"]
+        self.assertIn("reader_role", " ".join(db_init["command"]))
 
 
 if __name__ == "__main__":

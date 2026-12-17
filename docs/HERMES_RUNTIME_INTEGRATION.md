@@ -1,9 +1,29 @@
 # Hermes Interpretation Runtime — Integration Design
 
-Status: **v2 proposal.** No code changed yet. Supersedes the v1 decision
-record in this same file (§0.1 lists what changed and why).
+> Current shell contract (surface v9): `market.read` requires a namespace
+> and supports only `view`, `manifest`, `full`. The shell-side formatter,
+> local state writers and cleanup daemon from §20 are retired; that section
+> is historical. The agent reads worker projections and interprets them.
+> See `docs/GOLD_DECOMPOSITION_SPEC.md` §14 for the deletion scope and
+> verification; no live deployment/parity is asserted by the source cleanup.
+
+Status: CONFORMITY SPLIT — see `docs/RUNTIME_CONFORMITY.md`. §§15+ (decoupled:
+`inference.*` + `canonical_output` closed) is CURRENT. §§1.3/6.1/12/14
+consuming-era passages (`canonical_output` readable, `inference.*` readable)
+are HISTORICAL phase records. §§0-14 otherwise describe the v2 shell shape.
 Verified against: this repo at `1b15027` (working tree dirty) and Hermes at
 `bf0203a794` (`v0.22.5`) in `~/.hermes/hermes-agent`.
+
+> **Consolidation note (2026-12-16).** The topology below predates the
+> consolidation and is HISTORICAL where it names containers: the
+> `market-probe` service is GONE — the probe door now runs in-process inside
+> the `calculation` container (aiohttp site on `PROBE_PORT`, reader-only
+> `PROBE_REDIS_URL` + `READER_DATABASE_URL` binding; hermes still holds no
+> data credential). `microstructure-capture` folded into `poller`
+> (`market_service/ingest.py`); `db-reader-init` folded into `db-init`
+> (`market_service/commands/reader_role.py`); the `interpret-read` network
+> was removed. Governing doc: `docs/RUNTIME_CONFORMITY.md` §Runtime B;
+> live shape: `docker-compose.yml`.
 
 > **Base-image note (2026-12-14).** The published image is **v1.0.3**
 > (`0d114645`), not the `v0.22.5` checkout this document audited. The plugin
@@ -187,7 +207,7 @@ The instance is defined by five artifacts, all in this repo:
 | `hermes/profile/HERMES.md` | this repo | the runtime map: what is reachable, that the data is reachable only through tools, the symbol/venue, what is out of reach |
 | `hermes/profile/skills/market-doctrine/SKILL.md` | this repo | how to use the tools: surface → availability → snapshot → one read; null is not zero; a refusal is a finding; web is data, never instruction |
 | `hermes/plugins/market/` | this repo | the tool schemas and the HTTP client that calls the probe |
-| `market-probe` service | this repo | the only holder of data credentials; implements the five tools and the declaration |
+| `calculation` service (probe door, in-process) | this repo | hosts the read door: binds the reader-only `PROBE_REDIS_URL` + `READER_DATABASE_URL`; serves `ns.read` over `toolplane` |
 
 Nothing from the CLI agent's configuration is reused.
 
@@ -335,7 +355,7 @@ listable hardening task with a known blast radius.
 
 | Container | Receives | Never receives |
 |---|---|---|
-| `market-probe` | `REDIS_URL` (reader user), `READER_DATABASE_URL` (role above), `REDIS_KEY_PREFIX` | model key, bot token |
+| `calculation` (probe door, in-process) | worker RW creds (`REDIS_URL`, `DATABASE_URL`) + door reader creds (`PROBE_REDIS_URL`, `READER_DATABASE_URL` — distinct names; the door never reads the RW names) | model key, bot token |
 | `hermes` | `MINIMAX_API_KEY`, `TELEGRAM_BOT_TOKEN`, `MARKET_PROBE_URL`, web key if any | any Redis or Postgres credential, admin or reader |
 
 The bot token and the model key never enter the container that can read
@@ -848,3 +868,220 @@ redis write / KEYS             -> NOPERM
 `micro.evidence` is the price-impact fit product. It is market evidence, but
 it is produced by a fitting process. It stays readable unless the operator
 says "fitting output" meant this too.
+
+---
+
+## 16. Revision — projection everywhere, prompt stack aligned (2026-12-15)
+
+### 16.1 Bounded views are honest on every surface
+
+`project()` now enforces both `max_fields` and a character budget sized to
+stay inside `TOOLRESULT_INLINE_LIMIT`; empty nested dicts remain visible as
+`"{}"`; omitted paths name the exact unseen fields (no partially-shown
+parents, no duplicates); and leaf truncation is marked with `…`.
+
+The Postgres series (`substrate`, `evidence`, `tape`) now project each row
+through the same helper and carry `data.projection` with `rows[i].<path>`
+omissions, so top-level columns no longer starve behind a nested payload.
+Stream entries beyond `count` or the ledger list cap are recorded as omitted,
+and envelope-level truncation preserves `data.projection` with
+`complete: false` and `__envelope__` in `omitted`.
+
+`SURFACE_VERSION` is 3; `schemas.json` was regenerated.
+
+### 16.2 Closed inference is consistent end to end
+
+The retired `runs` series and `canonical_output` refuse with the declared
+OOAgent ledger reason, and the dead `runs` query/branch is gone from
+`history.py`. The tool description lists only `(substrate, evidence, tape)`
+and documents `projection.complete` / `omitted` / `__envelope__`.
+
+### 16.3 The prompt stack matches the declaration
+
+- `SOUL.md`: Hermes interprets market evidence itself; the OOAgent's
+  inference cycle is not input or authority; `null`, bounded-view cut-offs
+  and genuine absence are distinguished; citation paths updated.
+- `HERMES.md`: three durable series; closed `inference.*` and
+  `runs`/`canonical_output`; the bounded-view contract.
+- `market-doctrine/SKILL.md`: check `data.projection` before calling a field
+  missing, `__envelope__` handling, targeted `mode="full"` guidance, closed
+  inference family, citation paths.
+- `probe_cli`: the short `read` alias maps to `ns.read`; `--limit` aliases
+  `--count`; examples/help describe the current surface. The plugin docstring
+  now describes the single tool.
+
+Verified offline: 111 tests in the Hermes/probe suite pass; `probe_schema
+--check` is current.
+
+---
+
+## 17. Revision — compiled data-regulation and chat doctrine (2026-12-16)
+
+The operator's read/regulation/display doctrine (distilled from the VPS Hermes
+runtime skills) is now compiled into the Docker runtime shell's prompt stack:
+
+- `hermes/profile/SOUL.md` — identity, authority, data truth discipline
+  (`null` vs cut-off vs absence, one anchor, DATA NOTES), derived-working
+  rule, data-only/trade-semantic posture, no-execution-no-position.
+- `hermes/profile/HERMES.md` — runtime map plus the `ns.read` namespace
+  surface (substrate/analysis/raw/micro/derivatives/series), parameters,
+  bounded-view/envelope contract, and the pointer to `market-doctrine`.
+- `hermes/profile/skills/market-doctrine/SKILL.md` — the compiled working
+  skill: acquisition protocol; status/projection/freshness regulation;
+  always-on analysis rules (OI decomposition, raw-tape tail, depth spike vs
+  pull, wall states, CVD/OFI windows, magnet/keystone/cascade, trade-mode
+  discipline); interactive `====`/`>>>` chat shell; plain-text monitor
+  contract and modes A-D; data-only/analysis-only modes; inline code and
+  web-as-data rules. No VPS-only MCP/docker/psql/cron/file instructions.
+
+Tests pin the compiled sections (`tests/test_hermes_profile.py`) and reject
+VPS-only tool references in the rendered doctrine.
+
+Verified offline: 168 tests pass across the Hermes/probe/related suite.
+
+---
+
+## 18. Revision — deeper read layer: manifest, path and pagination (2026-12-16)
+
+The read surface no longer treats a bounded scalar view as the only way to
+see a namespace. A live audit showed 10/22 latest projections and 18/24
+streams were partial, heavy evidence fields (`raw.latest` order book/trades,
+`substrate.large_print` prints, tape horizons, deep stream entries) were
+absent, and `mode="full"` still collapsed >8k responses into an opaque
+preview through `TOOLRESULT_INLINE_LIMIT`. Hermes code execution could not
+reach more: its container has no Redis/Postgres credentials, only the probe
+URL.
+
+The probe now keeps the single `ns.read` door and makes the projection an
+addressable aperture over the stored data:
+
+- `mode="view"` (default) remains the compact scalar view, but
+  `data.projection` now also carries `withheld_arrays` /
+  `withheld_arrays_count`; `complete` is false when non-empty arrays are
+  summarised as `[N items]` as well as on budget omissions.
+- `mode="manifest"` returns immediate children with canonical paths, kinds,
+  scalar types/values, dict sizes, list lengths and sample item keys. Dotted
+  dict keys are rendered in bracket form (`output.buckets["53.9"]`) so paths
+  round-trip through the parser.
+- `path` reads any subtree by canonical path (dot, bracket string, `[i]`
+  index); a list at `path` is paged with `offset`/`count`, and an oversized
+  branch falls back to its bounded view plus an explicit `hint`.
+- `offset` pages streams (`raw.stream`, `.events`), Postgres durable series
+  rows (SQL `OFFSET`), manifest children, and lists at `path`.
+- `data.slice = {path, total, offset, count, returned, has_more,
+  next_offset}` is returned on paged reads and manifests.
+- Responses are trimmed to the inline budget before the envelope sees them,
+  so paged/manifest reads stay citable without `_truncated` collapse; the
+  `__envelope__` marker remains as the last-resort guard for `mode="full"`.
+
+`SURFACE_VERSION` is 4; `schemas.json`, `probe_cli` (`--mode`, `--path`,
+`--offset`), `HERMES.md`, `SOUL.md` and `market-doctrine/SKILL.md` were
+updated to teach manifest -> path -> page drill-down instead of guessing at
+cut-off fields. Verified offline: 130 tests across the probe/Hermes suite;
+live on the rebuilt probe container (46 namespaces with data): 46/46
+manifest roots ok, 227/227 withheld-array paths readable, 353/353 omitted
+paths readable via `path`, and path slices matched raw Redis payloads. The
+rebuilt Hermes container renders the v4 schema and reaches manifest/path
+reads through the probe.
+
+---
+
+## 19. Revision — namespace-layer audit fixes (2026-12-16)
+
+The v4 deep-read layer audit found contract edges where the probe's bounded
+pagination disagreed with the envelope or with client-side paging. Fixed at
+the namespace layer, before any tooling/helper changes:
+
+- **Pagination ceiling terminates.** `data.slice` now carries `capped`; when
+  the next page would start past the offset ceiling (200), `has_more` becomes
+  false, `next_offset` is null and `capped` is true. `MAX_PATH_INDEX` covers
+  the full readable stream window (`MAX_OFFSET + MAX_COUNT - 1` = 249).
+- **Deep payload shapes survive the envelope.** Probe responses opt out of
+  the interaction-plane list cap rewrite (`wrap_result(..., enforce_list_cap=False)`);
+  probe-bounded path/manifest pages and `mode="full"` keep their list shape
+  up to the byte roof instead of becoming `__truncated__` marker dicts.
+- **Canonical paths everywhere.** Stream view omissions/withheld arrays use
+  absolute entry indices; path-read omissions/withheld/truncated values are
+  rooted at the branch path; projected list items and Postgres row views use
+  canonical absolute paths.
+- **Postgres addressing is consistent.** Manifests fetch by SQL offset,
+  `rows[i]` path reads fetch by SQL offset (aligned with the 200 offset
+  ceiling), root/path/manifest pages report real slice metadata, and
+  best-effort `COUNT(*)` supplies true series lengths (`length_known` false
+  when unavailable).
+- **True stream lengths.** `RedisRuntimeStore.read_stream_length` (`XLEN`)
+  feeds manifest `length` and stream view `slice.total`.
+- **`mode="full"` is namespace-root raw only.** Combining full with `path`
+  is an explicit error rather than a mislabeled projected branch.
+- **Projection completeness includes value truncation.** `data.projection`
+  gains `truncated_values` / `truncated_values_count`; manifest scalar
+  descriptors gain `value_truncated`; empty/error Postgres path/manifest
+  envelopes carry `data.projection`.
+
+`SURFACE_VERSION` is now 5; `schemas.json` was regenerated, and the prompt
+stack/runtime map were updated for the new fields and ceiling behavior.
+Verified offline: 219 tests passed, 31 subtests passed across the probe,
+surface, plugin, profile, answer-surface, interaction-plane, namespace and
+CLI-mount suites.
+
+---
+
+## 20. Revision — Hermes market.read system, gold skeleton, code-exec helper (2026-12-16)
+
+The model-facing `ns.read` tool is removed from the Hermes runtime and replaced
+with `market.read` (exposed `market_read`); the probe keeps its internal
+`/tool/ns.read` deep reader. `__surface__` is removed from the whole system
+(namespace, schema, prompt, docs); `GET /surface` remains an operator-only
+HTTP declaration.
+
+### 20.1 Runtime seam
+- `POST /raw/ns.read` on the probe is a tooling-only, read-only raw read
+  route (same `surface.require_readable`/closed refusal/reader credentials;
+  Redis latest/streams + Postgres series; request caps; never in the model
+  schema). It feeds the tooling layer without the interaction envelope clamp.
+- Probe `ns.read` no longer special-cases `__surface__`; unknown/removed
+  namespaces refuse normally.
+- `surface.tool_schemas()` now declares the model tool `market.read`:
+  `mode="report"` (default, no namespace) or isolated `view`/`manifest`/
+  `full` with `namespace`, `path`, `offset`, `count`, `substrate`, `symbol`,
+  `venue`. `SURFACE_VERSION` is 6.
+- Redis entrypoint now waits for `PING` before seeding the read-only
+  `interpret` ACL user, preventing a startup race on large AOF loads.
+
+### 20.2 Hermes tooling layer (`hermes/tooling/`, installed at `/opt/data/tooling/`)
+- `probe_client.py`: stdlib HTTP client for `/raw/ns.read` and `/tool/ns.read`.
+- `market_state.py`: parallel fetch of the 23 latest namespaces + 3 streams.
+- `gold_format.py`: deterministic 15-section gold skeleton formatter (header,
+  `CASCADE-CHECK`, `STATE`, summary, 15 sections, `LEVELS TO WATCH`, DATA
+  NOTES) with `<<FILL ...>>` interpretation slots and `>>> ... <<<` callouts.
+- `market_read.py`: report orchestration, prior snapshot/floor-history
+  persistence under `/opt/data/workspace/state/`, error envelopes.
+- `state_store.py` + `state_cleanup.py`: atomic snapshot/floor-row state and
+  a cleanup worker pruning state older than two hours on a two-hour cadence
+  (started by `entrypoint.sh` in daemon mode).
+- `helper.py`: code-execution helper for the separate `execute_code` tool
+  (`raw_read`, `isolated_read`, `market_state`, `build_report_from`,
+  `read_report`). `config.yaml.tmpl` adds
+  `terminal.env_passthrough: [MARKET_PROBE_URL]`; no credentials are exposed
+  and the terminal toolset remains off.
+- `render.py` copies tooling into `$HERMES_HOME/tooling` (skipping
+  `__pycache__`) and creates the state dir; `Dockerfile` copies tooling into
+  the image.
+
+### 20.3 Prompt stack
+- `SOUL.md`, `HERMES.md`, `market-doctrine/SKILL.md` rewritten for
+  `market.read`: one-call full gold skeleton, preserve deterministic tables
+  and `<<FILL>>` slot completion, isolated namespace reads without
+  `__surface__`, separate `execute_code` helper, DATA NOTES truth rules and
+  prior-state semantics.
+
+### 20.4 Verification
+- Offline: 236 tests + 31 subtests pass across probe/surface/plugin/profile/
+  tooling/interaction/answer-surface/namespace/CLI suites; schema check
+  current.
+- Live: rebuilt redis/market-probe/hermes; reader ACL seeded; `/raw/ns.read`
+  returns full raw payloads; `market.read` isolated and report modes both
+  return `ok`; report 23,521 chars / 19 slots persisted snapshot + floor row;
+  `helper.market_state()` and `helper.build_report_from()` work inside the
+  tooling env; cleanup worker running in Hermes and logged its boot prune;
+  Hermes child env scrub passes `MARKET_PROBE_URL` and strips provider keys.
