@@ -1,6 +1,5 @@
 import unittest
 
-from market_service.analysis.macro import idiosyncratic
 from market_service.analysis.oi import (
     find_walls,
     oi_implied_value,
@@ -40,17 +39,6 @@ class OiFoldsTests(unittest.TestCase):
         out = oi_inflow_outflow(series, windows_bars=(12,))
         self.assertIn("1h", out)
         self.assertGreater(out["1h"]["change"], 0)
-
-
-class MacroFoldsTests(unittest.TestCase):
-    def test_idiosyncratic_label(self):
-        # SOL up 5%, BTC up 2%, beta 1.5 -> expected 3%, residual +2% -> OUTPERFORMING
-        sol = [0.01] * 5
-        btc = [0.004] * 5
-        out = idiosyncratic(sol, btc, beta=1.5)
-        self.assertEqual(out["label"], "OUTPERFORMING")
-        # compounded: SOL 5.10%, BTC 2.02%, expected 3.02%, residual ~ +2.08%
-        self.assertGreater(out["residual_percent"], 1.0)
 
 
 if __name__ == "__main__":

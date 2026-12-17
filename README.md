@@ -10,10 +10,9 @@ place, size, or manage orders.
 ```text
 crypto-ai-anal/
 ├── market_service/          # canonical package (one authority)
-│   ├── clients/             #   Binance / CoinGecko / CryptoQuant
-│   ├── calculations/        #   flow + deterministic signals
-│   ├── analysis/            #   market / oi / liquidations / macro
-│   ├── commands/snapshot.py #   harness snapshot CLI
+│   ├── clients/             #   Binance REST + WS depth client
+│   ├── calculations/        #   substrates/ + composition root
+│   ├── analysis/            #   oi / liquidations / regime / … (pure)
 │   ├── collector.py         #   persistent DB collector
 │   └── config.py
 ├── db/init/001_schema.sql   # Postgres schema
@@ -215,26 +214,20 @@ multi-container architecture.
 | Domain | What | Modules |
 |---|---|---|
 | `data-access` | pulls raw evidence | `market_service.clients.*` |
-| `calculation` | pure math over inputs | `calculations.flow`, `orderbook`, `volume_profile`, `technical`, `signals` |
-| `analysis` | derived interpretation | `analysis.market`, `oi`, `liquidations`, `macro`, `auction`, `demand`, `regime`, `wall_migration`, `path_absorption`, `stage` |
+| `calculation` | pure math over inputs | `calculations.substrates.*` + the `calculations.composition` root |
+| `analysis` | derived interpretation | `oi`, `liquidations`, `auction`, `demand`, `regime`, `wall_migration`, `path_absorption`, `stage` |
 | `monitor` | watch / summarise | (collector / long-running monitors) |
 
 ## Live JSON contract
 
-`python -m market_service.commands.snapshot SYMBOL --json` returns:
-
-- contract metadata + version
-- request parameters + timestamps + coverage spans
-- source status (`healthy` / `degraded`) and per-endpoint errors
-- raw evidence (spot/futures order books, tickers, trades, funding, OI)
-- deterministic flow metrics (CVD, OBI, VWAP, buy/sell, spread) — as *figures*
-- spot/futures CVD correlation
-- deterministic signals with the rule + input evidence that fired them
-- OI, liquidation-pressure, and macro analyses (when `--window` path used)
-- CryptoQuant on-chain context
+The standalone snapshot CLI (`market_service.commands.snapshot`) and its
+pull-path analyzer were retired with the legacy generation. The read surface
+is now the runtime probe (`market_service.runtime.probe` + `surface.py`) and,
+for the model, the single `market.read` tool (`surface.tool_schemas()`): one
+isolated namespace per call, `mode="view" | "manifest" | "full"`.
 
 `null` means a source did not provide a value — it is never substituted with
-zero. Use `--trades N` / `--depth N` to cap raw payload size.
+zero.
 
 ## Stack
 
