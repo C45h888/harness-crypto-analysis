@@ -1,7 +1,7 @@
-# Canonical runtime topology — poller feeds raw evidence into Redis on the
-# cadence set by POLL_SECONDS (30s default); the harness runs the pipeline
-# (calc + analysis + collate) on demand and passes the envelope to the NOOA
-# analyst suite, which itself runs on demand under the `tools` profile.
+# Runtime topology — ingest publishes evidence; calculation and analysis
+# workers publish projections. OOAgent runs one-shot inference on the default
+# network. Hermes uses the read probe on toolplane. The probe shares the
+# calculation process, not its control-plane listener.
 services:
   redis:
     build:
@@ -33,9 +33,8 @@ services:
     mem_limit: ${REDIS_MEM_LIMIT:-1600m}
     volumes:
       - redis_data:/data
-    # Dual-homed: the runtime keeps the default network, the probe reaches
-    # it over `interpret-read` (internal, no egress).
-    networks: [default, interpret-read]
+    # Default network only. The probe door binds the reader ACL user from
+    # inside the calculation container; no separate read network exists.
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -58,9 +57,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./db/init:/docker-entrypoint-initdb.d:ro
-    # Dual-homed: the runtime keeps the default network, the probe reaches
-    # it over `interpret-read` (internal, no egress).
-    networks: [default, interpret-read]
+    # Default network only — see the redis note.
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
@@ -69,56 +66,43 @@ services:
     # No auto-resurrect — see the RESTART_POLICY note on `poller`.
     restart: ${RESTART_POLICY:-no}
 
-  # One-shot schema bootstrap via Alembic. Runs once on `up`, exits.
+  # ONE-SHOT bootstrap: Alembic schema upgrade, then the reader-role
+  # convergence (the folded former `db-reader-init`). Runs once on `up`,
+  # exits. The reader-role SQL stays the single source of truth and is
+  # mounted read-only; the module executes it idempotently and FAILS the
+  # one-shot if the boundary self-check (closed tables unreadable) trips.
   db-init:
     build: .
     cpus: ${DB_INIT_CPUS:-0.5}
     mem_limit: ${DB_INIT_MEM_LIMIT:-512m}
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-c", "alembic upgrade head && python -m market_service.commands.reader_role"]
     env_file:
       - path: .env
         required: false
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-marketflow}
+      POSTGRES_DB: ${POSTGRES_DB:-marketflow}
+      PG_READER_PASSWORD: ${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}
     volumes:
       - ./alembic:/app/alembic:ro
       - ./alembic.ini:/app/alembic.ini:ro
+      - ./db/reader_role.sql:/app/db/reader_role.sql:ro
     depends_on:
       postgres:
         condition: service_healthy
     restart: "no"
 
-  # One-shot: create/refresh the read-only role the probe reads Postgres with.
-  # Runs on an EXISTING volume too (db/init only runs at initdb), so it is the
-  # supported way to converge the grants. Idempotent; safe on every `up`.
-  db-reader-init:
-    image: postgres:16-alpine
-    environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      PGREADER_PASSWORD: ${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}
-      PGUSER: ${POSTGRES_USER:-marketflow}
-      PGDATABASE: ${POSTGRES_DB:-marketflow}
-      PGHOST: postgres
-    volumes:
-      - ./db/reader_role.sql:/reader_role.sql:ro
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - 'psql -v ON_ERROR_STOP=1 -v pw="$$PGREADER_PASSWORD" -v db="$$PGDATABASE" -f /reader_role.sql'
-    depends_on:
-      postgres:
-        condition: service_healthy
-      db-init:
-        condition: service_completed_successfully
-    restart: "no"
-
-  # 5-second raw-evidence firehose. Fetches Binance data and appends
-  # to the Redis raw stream. No math, no analysis — just Binance → Redis.
+  # 5-second raw-evidence firehose + WebSocket depth capture — the INGEST
+  # plane in one container (the folded former `microstructure-capture`).
+  # Fetches Binance data and appends to the Redis raw streams. No math, no
+  # analysis — just Binance → Redis. Fail-fast: whichever ingest task exits
+  # first stops the container (see market_service/ingest.py).
   poller:
     build: .
     user: "marketflow"
-    command: ["python", "-m", "market_service.poller"]
-    cpus: ${POLLER_CPUS:-0.5}
-    mem_limit: ${POLLER_MEM_LIMIT:-512m}
+    command: ["python", "-m", "market_service.ingest"]
+    cpus: ${POLLER_CPUS:-0.75}
+    mem_limit: ${POLLER_MEM_LIMIT:-768m}
     env_file:
       - path: .env
         required: false
@@ -142,6 +126,16 @@ services:
       BINANCE_BASE_URL: ${BINANCE_BASE_URL:-}
       CRYPTOQUANT_API_KEY: ${CRYPTOQUANT_API_KEY:-}
       COINGECKO_BASE_URL: ${COINGECKO_BASE_URL:-}
+      # Microstructure capture — the second ingest task in this container.
+      MICROSTRUCTURE_SYMBOL: ${MICROSTRUCTURE_SYMBOL:-SOLUSDT}
+      MICROSTRUCTURE_VENUE: ${MICROSTRUCTURE_VENUE:-futures}
+      MICROSTRUCTURE_STREAM_MAXLEN: ${MICROSTRUCTURE_STREAM_MAXLEN:-10000}
+      MICROSTRUCTURE_SNAPSHOT_LEVELS: ${MICROSTRUCTURE_SNAPSHOT_LEVELS:-1000}
+      MICROSTRUCTURE_RECONNECT_SECONDS: ${MICROSTRUCTURE_RECONNECT_SECONDS:-2}
+      MICROSTRUCTURE_INTERVAL_SECONDS: ${MICROSTRUCTURE_INTERVAL_SECONDS:-10}
+      MICROSTRUCTURE_DEPTH_SPEED_MS: ${MICROSTRUCTURE_DEPTH_SPEED_MS:-500}
+      BINANCE_SPOT_WS_BASE: ${BINANCE_SPOT_WS_BASE:-wss://stream.binance.com:9443/ws}
+      BINANCE_FUTURES_WS_BASE: ${BINANCE_FUTURES_WS_BASE:-wss://fstream.binance.com/ws}
     depends_on:
       redis:
         condition: service_healthy
@@ -155,40 +149,6 @@ services:
     # when an operator explicitly runs `docker compose up`.
     # On a VPS where resilience matters, set RESTART_POLICY=unless-stopped
     # in .env to opt back into supervised restarts.
-    restart: ${RESTART_POLICY:-no}
-
-  # Optional, isolated event-level source for the paper-derived OFI work.
-  # This is deliberately separate from `poller`: a depth-stream reconnect or
-  # sequence gap cannot delay the five-second REST evidence path.
-  microstructure-capture:
-    build: .
-    user: "marketflow"
-    command: ["python", "-m", "market_service.microstructure.capture", "${MICROSTRUCTURE_SYMBOL:-SOLUSDT}"]
-    cpus: ${MICROSTRUCTURE_CPUS:-0.5}
-    mem_limit: ${MICROSTRUCTURE_MEM_LIMIT:-512m}
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-marketflow}
-      REDIS_URL: redis://redis:6379/0
-      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
-      MICROSTRUCTURE_VENUE: ${MICROSTRUCTURE_VENUE:-futures}
-      MICROSTRUCTURE_STREAM_MAXLEN: ${MICROSTRUCTURE_STREAM_MAXLEN:-10000}
-      MICROSTRUCTURE_SNAPSHOT_LEVELS: ${MICROSTRUCTURE_SNAPSHOT_LEVELS:-1000}
-      MICROSTRUCTURE_RECONNECT_SECONDS: ${MICROSTRUCTURE_RECONNECT_SECONDS:-2}
-      MICROSTRUCTURE_INTERVAL_SECONDS: ${MICROSTRUCTURE_INTERVAL_SECONDS:-10}
-      MICROSTRUCTURE_DEPTH_SPEED_MS: ${MICROSTRUCTURE_DEPTH_SPEED_MS:-500}
-      BINANCE_SPOT_WS_BASE: ${BINANCE_SPOT_WS_BASE:-wss://stream.binance.com:9443/ws}
-      BINANCE_FUTURES_WS_BASE: ${BINANCE_FUTURES_WS_BASE:-wss://fstream.binance.com/ws}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    depends_on:
-      redis:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-
-    # Auto-resurrect disabled — see the RESTART_POLICY note on `poller`.
     restart: ${RESTART_POLICY:-no}
 
   # OOAgent container — the interaction plane inside docker. The OO
@@ -235,9 +195,15 @@ services:
 
     restart: "no"
 
-  # CALCULATION CONTAINER — the substrate worker plane as ONE service, and the
-  # ONLY process that constructs workers. Data-driven: each worker task is a
-  # blocking XREADGROUP wait; no timer loops exist here.
+  # CALCULATION CONTAINER — owns substrate workers; also hosts the read probe.
+  # Two aiohttp sites bind distinct network addresses selected by scoped aliases:
+  # control on `default`, read probe on `toolplane`. Host-loopback publication
+  # alone would not isolate a wildcard listener from Hermes. This is socket
+  # isolation, not process isolation: this container still holds both sets of
+  # credentials. See docs/RUNTIME_CONFORMITY.md §Runtime B.
+  #
+  # Data-driven: each worker task is a blocking XREADGROUP wait; no timer
+  # loops exist here.
   #
   # Its control plane (GET /health, GET /status, POST /invoke) is the single
   # sanctioned way for any other process to request a fire-tick. Worker
@@ -271,9 +237,21 @@ services:
       SUBSTRATE_STALENESS_S: ${SUBSTRATE_STALENESS_S:-120}
       SUBSTRATE_PG_STRICT: ${SUBSTRATE_PG_STRICT:-1}
       CALC_CONTROL_PORT: ${CALC_CONTROL_PORT:-8041}
+      CALC_CONTROL_BIND_HOST: calculation-control
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-marketflow}
       DEPTH_LEVELS: ${DEPTH_LEVELS:-500}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # The probe does not fall back to the worker's REDIS_URL / DATABASE_URL.
+      PROBE_REDIS_URL: redis://interpret:${REDIS_READER_PASSWORD:?Set REDIS_READER_PASSWORD in .env}@redis:6379/0
+      READER_DATABASE_URL: postgresql://interpret_ro:${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-marketflow}
+      PROBE_PORT: ${PROBE_PORT:-8050}
+      PROBE_BIND_HOST: calculation-probe
+      PROBE_RAW_MAX_RESPONSE_BYTES: ${PROBE_RAW_MAX_RESPONSE_BYTES:-4194304}
+    networks:
+      default:
+        aliases: [calculation-control]
+      toolplane:
+        aliases: [calculation-probe]
     depends_on:
       redis:
         condition: service_healthy
@@ -282,7 +260,8 @@ services:
       db-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-m", "market_service.substrate_worker.calc_healthcheck"]
+      # Check the worker heartbeats and the separately bound probe listener.
+      test: ["CMD-SHELL", "python -m market_service.substrate_worker.calc_healthcheck && python -c 'import os,urllib.request; urllib.request.urlopen(\"http://\" + os.environ[\"PROBE_BIND_HOST\"] + \":\" + os.environ[\"PROBE_PORT\"] + \"/health\", timeout=2)'"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -339,50 +318,12 @@ services:
 
     restart: ${RESTART_POLICY:-no}
 
-  # MARKET PROBE — the ONLY process holding data credentials.
+  # HERMES RUNTIME SHELL — the interpretation instance (see
+  # docs/RUNTIME_CONFORMITY.md Runtime B).
   #
-  # Serves the five declared tools over HTTP to the runtime shell. It sits on
-  # `interpret-read` (redis + postgres, internal) and `toolplane` (the agent,
-  # internal): it can reach the data, the agent cannot, and neither can reach
-  # the internet from here.
-  market-probe:
-    build: .
-    image: crypto-ai-anal-probe:latest
-    user: "marketflow"
-    command: ["python", "-m", "market_service.commands.probe_server"]
-    cpus: ${PROBE_CPUS:-0.5}
-    mem_limit: ${PROBE_MEM_LIMIT:-512m}
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      REDIS_URL: redis://interpret:${REDIS_READER_PASSWORD:?Set REDIS_READER_PASSWORD in .env}@redis:6379/0
-      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-marketflow}
-      REDIS_STREAM_MAXLEN: ${REDIS_STREAM_MAXLEN:-1200}
-      READER_DATABASE_URL: postgresql://interpret_ro:${PG_READER_PASSWORD:?Set PG_READER_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-marketflow}
-      PROBE_PORT: ${PROBE_PORT:-8050}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    networks: [interpret-read, toolplane]
-    depends_on:
-      redis:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      db-reader-init:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8050/health',timeout=2)"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-    restart: ${RESTART_POLICY:-no}
-
-  # HERMES RUNTIME SHELL — the interpretation instance (phase 0).
-  #
-  # No gateway, no market tools yet: this service exists to prove the base
-  # composition — pinned image, rendered profile, working model path — before
-  # any data surface is attached. It joins ONLY `egress`; it cannot resolve
-  # redis, postgres, or any runtime control plane.
+  # Gateway + `market_read` use the read probe over `toolplane`. Calculation
+  # control listens on `default` only; Redis and Postgres are not on the
+  # shell's networks (`toolplane` + `egress`). The shell holds no store URL.
   #
   # Verify:
   #   docker compose run --rm hermes --version
@@ -407,16 +348,18 @@ services:
       MINIMAX_API_KEY: ${NOOA_API_KEY:-}
       # The ONLY way this container reaches data. It holds no Redis or
       # Postgres credential of any kind.
-      MARKET_PROBE_URL: http://market-probe:${PROBE_PORT:-8050}
+      MARKET_PROBE_URL: http://calculation:${PROBE_PORT:-8050}
       # The gateway's platform credential. Absent -> no platform is enabled.
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      # Fail-closed access: only this operator id may use the bot.
+      TELEGRAM_ALLOWED_USERS: ${TELEGRAM_ALLOWED_USERS:-}
     volumes:
       - hermes_data:/opt/data
     networks:
       - toolplane
       - egress
     depends_on:
-      market-probe:
+      calculation:
         condition: service_healthy
     # The gateway is the interaction surface: it connects the platform
     # plugins (Telegram) and serves the agent loop. Headless checks still
@@ -430,10 +373,8 @@ networks:
   # The only network the shell uses for egress: model, Telegram, web.
   egress:
     driver: bridge
-  # Data plane: redis + postgres + the probe. Internal — no egress.
-  interpret-read:
-    internal: true
-  # The single edge between the agent and the data: the probe. Internal.
+  # Internal edge for the read probe address; calculation control binds its
+  # other network address, never this one.
   toolplane:
     internal: true
 

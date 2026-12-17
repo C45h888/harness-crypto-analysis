@@ -30,9 +30,12 @@ redis-server \
   --daemonize no &
 REDIS_PID=$!
 
-# Wait for the unix socket to come up (max 30s).
-for i in $(seq 1 60); do
-  if [ -S /tmp/redis.sock ]; then break; fi
+# Wait until Redis answers PING (the socket exists while the dataset is
+# still loading, so a socket-only check races ACL seeding on large AOFs).
+for i in $(seq 1 120); do
+  if [ -S /tmp/redis.sock ] && redis-cli -s /tmp/redis.sock ping >/dev/null 2>&1; then
+    break
+  fi
   sleep 0.5
 done
 
